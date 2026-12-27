@@ -251,7 +251,98 @@ export function hasGeminiApiKey(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
 }
 
-export function formatGeminiError(err: unknown): { status: number; message: string } {
+export function isRateLimitError(err: unknown): boolean {
+  const status = (err as { status?: number; code?: number })?.status ?? (err as { code?: number })?.code;
+  if (status === 429) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return /RESOURCE_EXHAUSTED|\b429\b|quota|rate.?limit|too many requests/i.test(message);
+}
+
+export function isDailyQuotaError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /per.?day|PerDay|daily|GenerateRequestsPerDay|limit:\s*0\b/i.test(message);
+}
+
+export function parseRetryAfterMs(err: unknown): number | null {
+  const maybeHeaders = (err as { headers?: { get?: (k: string) => string | null } })?.headers;
+  const headerVal = typeof maybeHeaders?.get === 'function' ? maybeHeaders.get('retry-after') : null;
+  if (headerVal) {
+    const secs = Number.parseFloat(headerVal);
+    if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  }
+
+  const raw = err instanceof Error ? err.message : String(err);
+  const retryInMatch = raw.match(/retry\s+in\s+([\d.]+)\s*(ms|s|m)?/i);
+  if (retryInMatch) {
+    const val = Number.parseFloat(retryInMatch[1]);
+    const unit = (retryInMatch[2] || 's').toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      if (unit === 'ms') return Math.round(val);
+      if (unit === 'm') return Math.round(val * 60_000);
+      return Math.round(val * 1000);
+    }
+  }
+
+  const retryDelayMatch = raw.match(/retryDelay["']?\s*[:=]\s*["']?([\d.]+)s/i);
+  if (retryDelayMatch) {
+    const val = Number.parseFloat(retryDelayMatch[1]);
+    if (Number.isFinite(val) && val > 0) return Math.round(val * 1000);
+  }
+
+  return null;
+}
+
+export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function withRateLimitRetry<T>(
+  fn: () => Promise<T>,
+  opts: {
+    maxRetries?: number;
+    maxWaitMs?: number;
+    signal?: AbortSignal;
+    onRetry?: (attempt: number, waitMs: number) => void;
+  } = {},
+): Promise<T> {
+  const maxRetries = opts.maxRetries ?? 2;
+  const maxWaitMs = opts.maxWaitMs ?? 20_000;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      if (!isRateLimitError(err) || isDailyQuotaError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      const hinted = parseRetryAfterMs(err);
+      const backoff = Math.round(3000 * Math.pow(2, attempt) + Math.random() * 600);
+      const waitMs = Math.min(maxWaitMs, hinted !== null ? hinted + 600 : backoff);
+      attempt++;
+      opts.onRetry?.(attempt, waitMs);
+      await sleepWithSignal(waitMs, opts.signal);
+    }
+  }
+}
+
+export function formatGeminiError(err: unknown): { status: number; message: string; isRateLimit?: boolean; isDailyQuota?: boolean } {
   const message = err instanceof Error ? err.message : String(err);
   if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|403/i.test(message)) {
     return {
@@ -260,10 +351,22 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
         'Gemini API key could not be verified. Check GEMINI_API_KEY in Settings > Secrets (or your Docker .env file).',
     };
   }
-  if (/RESOURCE_EXHAUSTED|429|quota/i.test(message)) {
+  if (isRateLimitError(err)) {
+    if (isDailyQuotaError(err)) {
+      return {
+        status: 429,
+        isRateLimit: true,
+        isDailyQuota: true,
+        message:
+          'Daily Gemini speech synthesis quota reached. Wait for the quota reset or check your API plan/billing in Google AI Studio.',
+      };
+    }
+    const retryMs = parseRetryAfterMs(err);
+    const waitHint = retryMs && retryMs >= 1000 ? ` Retry in ~${Math.ceil(retryMs / 1000)}s.` : ' Please wait about a minute and try again.';
     return {
       status: 429,
-      message: 'Speech synthesis quota temporarily reached. Please wait a moment and try again.',
+      isRateLimit: true,
+      message: `Speech synthesis rate limit reached.${waitHint}`,
     };
   }
   return {
@@ -280,6 +383,10 @@ export async function synthesizeTextToWavBuffer(opts: {
   speed: number;
   pitch: number;
   extraStyleDirective?: string;
+  maxRetries?: number;
+  maxWaitMs?: number;
+  signal?: AbortSignal;
+  onRetry?: (attempt: number, waitMs: number) => void;
 }): Promise<Buffer> {
   if (!hasGeminiApiKey()) {
     throw new Error('GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets or your Docker environment.');
@@ -287,37 +394,47 @@ export async function synthesizeTextToWavBuffer(opts: {
 
   const directive = buildSpeechStyleDirective(opts.style, opts.speed, opts.pitch, opts.extraStyleDirective);
 
-  const interaction = await audioAi.interactions.create({
-    model: TTS_MODEL,
-    input: [
-      {
-        type: 'text',
-        text: opts.text,
-        annotations: [
+  return withRateLimitRetry(
+    async () => {
+      const interaction = await audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
           {
-            type: 'speech_metadata',
-            style: directive,
+            type: 'text',
+            text: opts.text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: directive,
+              },
+            ],
           },
         ],
-      },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: opts.language || 'en-US',
-          voice: opts.voice,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: opts.language || 'en-US',
+              voice: opts.voice,
+            },
+          ],
         },
-      ],
-    },
-    store: false,
-  });
+        store: false,
+      });
 
-  const audioData = interaction.output_audio?.data;
-  if (!audioData) {
-    throw new Error('No audio data was returned from the speech engine.');
-  }
-  return Buffer.from(audioData, 'base64');
+      const audioData = interaction.output_audio?.data;
+      if (!audioData) {
+        throw new Error('No audio data was returned from the speech engine.');
+      }
+      return Buffer.from(audioData, 'base64');
+    },
+    {
+      maxRetries: opts.maxRetries ?? 2,
+      maxWaitMs: opts.maxWaitMs ?? 20_000,
+      signal: opts.signal,
+      onRetry: opts.onRetry,
+    },
+  );
 }
 
 export async function streamTextToPcm(opts: {
@@ -330,52 +447,74 @@ export async function streamTextToPcm(opts: {
   extraStyleDirective?: string;
   onChunk: (pcmChunk: Buffer) => void;
   signal?: AbortSignal;
+  maxRetries?: number;
+  maxWaitMs?: number;
+  onRetry?: (attempt: number, waitMs: number) => void;
 }): Promise<Buffer> {
   if (!hasGeminiApiKey()) {
     throw new Error('GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets or your Docker environment.');
   }
 
   const directive = buildSpeechStyleDirective(opts.style, opts.speed, opts.pitch, opts.extraStyleDirective);
+  const maxRetries = opts.maxRetries ?? 2;
+  const maxWaitMs = opts.maxWaitMs ?? 18_000;
 
-  const stream = await audioAi.interactions.create({
-    model: TTS_MODEL,
-    input: [
-      {
-        type: 'text',
-        text: opts.text,
-        annotations: [
+  let attempt = 0;
+  while (true) {
+    const chunks: Buffer[] = [];
+    try {
+      const stream = await audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
           {
-            type: 'speech_metadata',
-            style: directive,
+            type: 'text',
+            text: opts.text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: directive,
+              },
+            ],
           },
         ],
-      },
-    ],
-    response_format: { type: 'audio' },
-    generation_config: {
-      speech_config: [
-        {
-          language: opts.language || 'en-US',
-          voice: opts.voice,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: opts.language || 'en-US',
+              voice: opts.voice,
+            },
+          ],
         },
-      ],
-    },
-    stream: true,
-    store: false,
-  });
+        stream: true,
+        store: false,
+      });
 
-  const chunks: Buffer[] = [];
-  for await (const event of stream) {
-    if (opts.signal?.aborted) {
-      break;
-    }
-    if (event.event_type === 'step.delta' && event.delta?.type === 'audio' && event.delta.data) {
-      const pcm = Buffer.from(event.delta.data, 'base64');
-      if (pcm.length > 0) {
-        chunks.push(pcm);
-        opts.onChunk(pcm);
+      for await (const event of stream) {
+        if (opts.signal?.aborted) {
+          break;
+        }
+        if (event.event_type === 'step.delta' && event.delta?.type === 'audio' && event.delta.data) {
+          const pcm = Buffer.from(event.delta.data, 'base64');
+          if (pcm.length > 0) {
+            chunks.push(pcm);
+            opts.onChunk(pcm);
+          }
+        }
       }
+      return Buffer.concat(chunks);
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      // Only retry if no audio has already been emitted to the client
+      if (chunks.length > 0 || !isRateLimitError(err) || isDailyQuotaError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      const hinted = parseRetryAfterMs(err);
+      const backoff = Math.round(3000 * Math.pow(2, attempt) + Math.random() * 600);
+      const waitMs = Math.min(maxWaitMs, hinted !== null ? hinted + 600 : backoff);
+      attempt++;
+      opts.onRetry?.(attempt, waitMs);
+      await sleepWithSignal(waitMs, opts.signal);
     }
   }
-  return Buffer.concat(chunks);
 }

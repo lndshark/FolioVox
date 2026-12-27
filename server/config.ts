@@ -41,6 +41,13 @@ export function loadSettings(): AppSettings {
     defaultSpeed: 1.0,
     defaultPitch: 0,
     autoCacheOffline: false,
+    ttsProvider: 'gemini',
+    localTtsUrl: '',
+    localTtsModel: 'kokoro',
+    localTtsVoice: 'af_heart',
+    dailyRequestLimit: 0,
+    rpmLimit: 0,
+    pauseOnSoftLimit: true,
     updatedAt: new Date().toISOString(),
   };
 
@@ -62,6 +69,19 @@ export function loadSettings(): AppSettings {
       defaultPitch: clampNum(raw.defaultPitch, -6, 6, fallback.defaultPitch),
       defaultStyle: isStyleId(raw.defaultStyle) ? raw.defaultStyle : fallback.defaultStyle,
       autoCacheOffline: Boolean(raw.autoCacheOffline),
+      ttsProvider: raw.ttsProvider === 'local' ? 'local' : 'gemini',
+      localTtsUrl: typeof raw.localTtsUrl === 'string' ? raw.localTtsUrl.trim().slice(0, 300) : '',
+      localTtsModel:
+        typeof raw.localTtsModel === 'string' && raw.localTtsModel.trim()
+          ? raw.localTtsModel.trim().slice(0, 120)
+          : fallback.localTtsModel,
+      localTtsVoice:
+        typeof raw.localTtsVoice === 'string' && raw.localTtsVoice.trim()
+          ? raw.localTtsVoice.trim().slice(0, 120)
+          : fallback.localTtsVoice,
+      dailyRequestLimit: clampInt(raw.dailyRequestLimit, 0, 100000, 0),
+      rpmLimit: clampInt(raw.rpmLimit, 0, 1000, 0),
+      pauseOnSoftLimit: raw.pauseOnSoftLimit !== undefined ? Boolean(raw.pauseOnSoftLimit) : true,
     };
   } catch {
     return fallback;

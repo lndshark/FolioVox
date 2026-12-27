@@ -10,19 +10,28 @@ import {
   KeyRound,
   Check,
   ShieldAlert,
+  Activity,
+  Server,
+  Cloud,
+  RotateCcw,
+  PlugZap,
+  Clock,
+  AlertTriangle,
 } from 'lucide-react';
 import type {
   AppSettings,
   AuthUser,
+  LocalTtsTestResult,
   NarrationStyleId,
   StorageStats,
   StylePreset,
+  UsageSnapshot,
   UserRole,
   VoiceId,
   VoiceOption,
 } from '../types.ts';
 import { apiFetch } from '../lib/api.ts';
-import { formatBytes } from '../lib/format.ts';
+import { formatBytes, formatNumber, formatReadableDuration } from '../lib/format.ts';
 
 interface SettingsViewProps {
   currentUser: AuthUser;
@@ -32,7 +41,7 @@ interface SettingsViewProps {
   onSettingsSaved: (settings: AppSettings) => void;
 }
 
-type SettingsTab = 'storage' | 'defaults' | 'users';
+type SettingsTab = 'storage' | 'engine' | 'defaults' | 'users';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentUser,
@@ -48,7 +57,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [storage, setStorage] = useState<StorageStats | null>(null);
+  const [usage, setUsage] = useState<UsageSnapshot | null>(null);
+  const [localTtsApiKeyConfigured, setLocalTtsApiKeyConfigured] = useState(false);
+  const [geminiApiConfigured, setGeminiApiConfigured] = useState(false);
   const [migrateData, setMigrateData] = useState(true);
+
+  // Local TTS test state
+  const [testingLocal, setTestingLocal] = useState(false);
+  const [testResult, setTestResult] = useState<LocalTtsTestResult | null>(null);
+  const [discoveredVoices, setDiscoveredVoices] = useState<string[]>([]);
+  const [resettingUsage, setResettingUsage] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [envAdminEnabled, setEnvAdminEnabled] = useState(false);
@@ -65,6 +84,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
 
+  const refreshUsage = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/usage');
+      if (res.ok) {
+        const data = await res.json();
+        setUsage(data.usage as UsageSnapshot);
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     if (!isAdmin) {
       setLoading(false);
@@ -80,6 +111,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         const sData = await sRes.json();
         setSettings(sData.settings as AppSettings);
         setStorage(sData.storage as StorageStats);
+        setUsage((sData.usage as UsageSnapshot) || null);
+        setGeminiApiConfigured(Boolean(sData.apiConfigured));
+        setLocalTtsApiKeyConfigured(Boolean(sData.localTtsApiKeyConfigured));
       }
       if (uRes.ok) {
         const uData = await uRes.json();
@@ -97,6 +131,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Live-refresh usage stats while on the Engine & Usage tab
+  useEffect(() => {
+    if (!isAdmin || tab !== 'engine') return;
+    const poll = window.setInterval(() => {
+      void refreshUsage();
+    }, 5000);
+    const tick = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(poll);
+      window.clearInterval(tick);
+    };
+  }, [isAdmin, tab, refreshUsage]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,6 +165,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           defaultSpeed: settings.defaultSpeed,
           defaultPitch: settings.defaultPitch,
           autoCacheOffline: settings.autoCacheOffline,
+          ttsProvider: settings.ttsProvider,
+          localTtsUrl: settings.localTtsUrl,
+          localTtsModel: settings.localTtsModel,
+          localTtsVoice: settings.localTtsVoice,
+          dailyRequestLimit: settings.dailyRequestLimit,
+          rpmLimit: settings.rpmLimit,
+          pauseOnSoftLimit: settings.pauseOnSoftLimit,
         }),
       });
       const data = await res.json();
@@ -126,12 +182,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
       setSettings(data.settings as AppSettings);
       setStorage(data.storage as StorageStats);
+      if (data.usage) setUsage(data.usage as UsageSnapshot);
+      if (typeof data.apiConfigured === 'boolean') setGeminiApiConfigured(data.apiConfigured);
+      if (typeof data.localTtsApiKeyConfigured === 'boolean') {
+        setLocalTtsApiKeyConfigured(data.localTtsApiKeyConfigured);
+      }
       onSettingsSaved(data.settings as AppSettings);
       onNotify('Settings saved.');
     } catch {
       onNotify('Network error while saving settings.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestLocalTts = async () => {
+    if (!settings) return;
+    setTestingLocal(true);
+    setTestResult(null);
+    try {
+      const res = await apiFetch('/api/settings/test-local-tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: settings.localTtsUrl }),
+      });
+      const data = (await res.json()) as LocalTtsTestResult;
+      setTestResult(data);
+      if (data.voices && data.voices.length > 0) {
+        setDiscoveredVoices(data.voices);
+      }
+      onNotify(data.message, data.ok ? 'info' : 'error');
+    } catch {
+      setTestResult({ ok: false, message: 'Network error while testing local TTS server.' });
+      onNotify('Network error while testing local TTS server.', 'error');
+    } finally {
+      setTestingLocal(false);
+    }
+  };
+
+  const handleResetUsage = async () => {
+    setResettingUsage(true);
+    try {
+      const res = await apiFetch('/api/usage/reset', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotify(data.error || 'Could not reset usage counters.', 'error');
+        return;
+      }
+      setUsage(data.usage as UsageSnapshot);
+      onNotify("Reset today's usage counters and cooldown.");
+    } catch {
+      onNotify('Failed to reset usage counters.', 'error');
+    } finally {
+      setResettingUsage(false);
     }
   };
 
@@ -266,10 +369,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 self-start sm:self-auto">
+        <div className="inline-flex items-center flex-wrap gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 self-start sm:self-auto">
           {(
             [
               ['storage', 'Storage & Paths', FolderOpen],
+              ['engine', 'Engine & Usage', Activity],
               ['defaults', 'Narration Defaults', SlidersHorizontal],
               ['users', 'Users', Users],
             ] as const
@@ -419,6 +523,367 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </section>
           )}
+        </form>
+      ) : tab === 'engine' ? (
+        <form onSubmit={handleSaveSettings} className="space-y-6">
+          {/* TTS Engine Selector */}
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Speech synthesis engine
+              </h2>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                Choose between Gemini cloud narration or your own self-hosted OpenAI-compatible TTS server (Kokoro-FastAPI, Piper HTTP, OpenedAI-Speech).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <button
+                type="button"
+                onClick={() => setSettings({ ...settings, ttsProvider: 'gemini' })}
+                className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
+                  settings.ttsProvider === 'gemini'
+                    ? 'border-[#0F766E] bg-teal-50/60 dark:bg-teal-950/30 ring-1 ring-[#0F766E]/30'
+                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <Cloud className="w-4 h-4 text-[#0F766E] dark:text-teal-400" />
+                    Gemini TTS (Cloud)
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    {geminiApiConfigured ? 'API key set' : 'Key missing'}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  High-fidelity built-in voices (including Talia) with live streaming and style direction. Subject to your Gemini API rate and daily quotas.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettings({ ...settings, ttsProvider: 'local' })}
+                className={`text-left rounded-xl border p-4 transition-colors cursor-pointer ${
+                  settings.ttsProvider === 'local'
+                    ? 'border-[#0F766E] bg-teal-50/60 dark:bg-teal-950/30 ring-1 ring-[#0F766E]/30'
+                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <Server className="w-4 h-4 text-[#0F766E] dark:text-teal-400" />
+                    Local TTS Server
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    No cloud limits
+                  </span>
+                </div>
+                <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Connect to an OpenAI-compatible <code className="font-mono text-[11px]">/v1/audio/speech</code> container in Docker or on your LAN.
+                </p>
+              </button>
+            </div>
+
+            {settings.ttsProvider === 'local' && (
+              <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="sm:col-span-2">
+                    <label htmlFor="local-tts-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Server base URL
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="local-tts-url"
+                        type="url"
+                        placeholder="http://kokoro:8880"
+                        value={settings.localTtsUrl}
+                        onChange={(e) => setSettings({ ...settings, localTtsUrl: e.target.value })}
+                        className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleTestLocalTts()}
+                        disabled={testingLocal || !settings.localTtsUrl.trim()}
+                        className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        {testingLocal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />}
+                        Test connection
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                      Example: <code className="font-mono text-[11px]">http://kokoro:8880</code> (Docker sidecar) or <code className="font-mono text-[11px]">http://host.docker.internal:8880</code>. Optional auth token is read from <code className="font-mono text-[11px]">LOCAL_TTS_API_KEY</code> in your server environment ({localTtsApiKeyConfigured ? 'currently configured' : 'not set'}).
+                    </p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="local-tts-model" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Model name
+                    </label>
+                    <input
+                      id="local-tts-model"
+                      type="text"
+                      placeholder="kokoro"
+                      value={settings.localTtsModel}
+                      onChange={(e) => setSettings({ ...settings, localTtsModel: e.target.value })}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="local-tts-voice" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                      Default local voice ID
+                    </label>
+                    <input
+                      id="local-tts-voice"
+                      type="text"
+                      list="local-tts-voices-list"
+                      placeholder="af_heart"
+                      value={settings.localTtsVoice}
+                      onChange={(e) => setSettings({ ...settings, localTtsVoice: e.target.value })}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100"
+                    />
+                    {discoveredVoices.length > 0 && (
+                      <datalist id="local-tts-voices-list">
+                        {discoveredVoices.map((v) => (
+                          <option key={v} value={v} />
+                        ))}
+                      </datalist>
+                    )}
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Used when a book uses a built-in Gemini voice name. Click Test connection to discover server voices.
+                    </p>
+                  </div>
+                </div>
+
+                {testResult && (
+                  <div
+                    className={`rounded-lg px-3.5 py-2.5 text-xs border ${
+                      testResult.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                        : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {testResult.message}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Usage & Soft Limits */}
+          {usage && (() => {
+            const cooldownSec =
+              usage.cooldownUntil ? Math.max(0, Math.ceil((Date.parse(usage.cooldownUntil) - nowTick) / 1000)) : 0;
+            const dailyPct =
+              settings.dailyRequestLimit > 0
+                ? Math.min(100, Math.round((usage.today.geminiRequests / settings.dailyRequestLimit) * 100))
+                : 0;
+            const rpmPct =
+              settings.rpmLimit > 0
+                ? Math.min(100, Math.round((usage.requestsLastMinute / settings.rpmLimit) * 100))
+                : 0;
+            const maxDayReqs = Math.max(1, ...usage.history.map((d) => d.requests));
+
+            return (
+              <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      Usage &amp; rate limits
+                    </h2>
+                    <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                      Tracked locally by FolioVox. Official Gemini API account quotas and billing limits are managed in Google AI Studio.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleResetUsage()}
+                    disabled={resettingUsage}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer self-start whitespace-nowrap"
+                  >
+                    {resettingUsage ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                    Reset today
+                  </button>
+                </div>
+
+                {cooldownSec > 0 && (
+                  <div className="rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-medium">
+                        Rate-limit cooldown active ({cooldownSec}s remaining)
+                      </p>
+                      {usage.lastRateLimitMessage && (
+                        <p className="mt-0.5 opacity-90">{usage.lastRateLimitMessage}</p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Requests today</p>
+                    <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(usage.today.requests)}
+                      {settings.dailyRequestLimit > 0 && (
+                        <span className="text-xs font-normal text-slate-500"> / {formatNumber(settings.dailyRequestLimit)}</span>
+                      )}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {usage.today.geminiRequests} Gemini · {usage.today.localRequests} local
+                    </p>
+                    {settings.dailyRequestLimit > 0 && (
+                      <div className="mt-2 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${dailyPct >= 90 ? 'bg-red-500' : dailyPct >= 70 ? 'bg-amber-500' : 'bg-[#0F766E]'}`}
+                          style={{ width: `${dailyPct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Gemini last 60s</p>
+                    <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(usage.requestsLastMinute)}
+                      {settings.rpmLimit > 0 && (
+                        <span className="text-xs font-normal text-slate-500"> / {formatNumber(settings.rpmLimit)}</span>
+                      )}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {usage.today.rateLimitHits} limit hit{usage.today.rateLimitHits === 1 ? '' : 's'} today
+                    </p>
+                    {settings.rpmLimit > 0 && (
+                      <div className="mt-2 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${rpmPct >= 90 ? 'bg-red-500' : rpmPct >= 70 ? 'bg-amber-500' : 'bg-[#0F766E]'}`}
+                          style={{ width: `${rpmPct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Characters today</p>
+                    <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatNumber(usage.today.characters)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatNumber(usage.totalCharacters)} all-time
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Audio today</p>
+                    <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {formatReadableDuration(usage.today.audioSeconds)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatReadableDuration(usage.totalAudioSeconds)} all-time
+                    </p>
+                  </div>
+                </div>
+
+                {/* Compact 7-day request history */}
+                <div className="pt-2">
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-3 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5" />
+                    Last 7 days (requests)
+                  </p>
+                  <div className="grid grid-cols-7 gap-2 items-end h-20">
+                    {usage.history.map((day) => {
+                      const heightPct = day.requests > 0 ? Math.max(10, Math.round((day.requests / maxDayReqs) * 100)) : 4;
+                      const label = day.date.slice(5);
+                      return (
+                        <div key={day.date} className="flex flex-col items-center gap-1 h-full justify-end">
+                          <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                            {day.requests > 0 ? day.requests : ''}
+                          </span>
+                          <div className="w-full flex-1 flex items-end">
+                            <div
+                              title={`${day.date}: ${day.requests} requests (${day.geminiRequests} Gemini, ${day.localRequests} local)`}
+                              className={`w-full rounded-t transition-all ${
+                                day.requests > 0
+                                  ? 'bg-[#0F766E]/85 dark:bg-teal-500/80'
+                                  : 'bg-slate-200 dark:bg-slate-800'
+                              }`}
+                              style={{ height: `${heightPct}%` }}
+                            />
+                          </div>
+                          <span className="font-mono text-[10px] text-slate-400 tabular-nums">{label}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Soft limits */}
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label htmlFor="daily-limit" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                        Daily Gemini request limit (0 = unlimited)
+                      </label>
+                      <input
+                        id="daily-limit"
+                        type="number"
+                        min={0}
+                        max={100000}
+                        value={settings.dailyRequestLimit}
+                        onChange={(e) => setSettings({ ...settings, dailyRequestLimit: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="rpm-limit" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                        Per-minute Gemini limit / RPM (0 = unlimited)
+                      </label>
+                      <input
+                        id="rpm-limit"
+                        type="number"
+                        min={0}
+                        max={1000}
+                        value={settings.rpmLimit}
+                        onChange={(e) => setSettings({ ...settings, rpmLimit: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-3 cursor-pointer select-none">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={settings.pauseOnSoftLimit}
+                      onClick={() => setSettings({ ...settings, pauseOnSoftLimit: !settings.pauseOnSoftLimit })}
+                      className={`w-5 h-5 rounded flex items-center justify-center border transition-colors ${
+                        settings.pauseOnSoftLimit
+                          ? 'bg-[#0F766E] border-[#0F766E] text-white'
+                          : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
+                      }`}
+                    >
+                      {settings.pauseOnSoftLimit && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                    <span className="text-sm text-slate-700 dark:text-slate-300">
+                      Automatically pause conversion queue when a configured limit is reached
+                    </span>
+                  </label>
+                </div>
+
+                <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2 text-sm font-medium text-white hover:bg-[#0D655E] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                    Save engine &amp; limits
+                  </button>
+                </div>
+              </section>
+            );
+          })()}
         </form>
       ) : tab === 'defaults' ? (
         <form onSubmit={handleSaveSettings} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-6">

@@ -17,15 +17,32 @@ import {
   mergeChaptersToM4b,
 } from './server/audio.ts';
 import {
+  hasLocalTtsApiKey,
+  streamWithLocalTts,
+  synthesizeWithLocalTts,
+  testLocalTtsConnection,
+  validateLocalTtsUrl,
+} from './server/localTts.ts';
+import {
+  checkSoftLimits,
+  getUsageSnapshot,
+  recordRateLimitHit,
+  recordTtsRequest,
+  resetTodayUsage,
+} from './server/usage.ts';
+import {
   STYLE_PRESETS,
   computeWavDurationSeconds,
   formatGeminiError,
   hasGeminiApiKey,
   isValidStyle,
+  parseRetryAfterMs,
+  sleepWithSignal,
   splitTextIntoChunks,
   streamTextToPcm,
   stripWavHeaderIfPresent,
   synthesizeTextToWavBuffer,
+  wrapPcmInWav,
 } from './server/tts.ts';
 import {
   authenticateCredentials,
@@ -164,11 +181,18 @@ function isKnownVoice(voiceId: string): boolean {
 // Real-time Server-Sent Events hub
 const sseClients = new Set<Response>();
 
+function isTtsConfigured(): boolean {
+  if (settings.ttsProvider === 'local') {
+    return Boolean(settings.localTtsUrl && settings.localTtsUrl.trim().length > 0);
+  }
+  return hasGeminiApiKey();
+}
+
 function getSnapshot(): LibrarySnapshot {
   return {
     books,
     queue: queueState,
-    apiConfigured: hasGeminiApiKey(),
+    apiConfigured: isTtsConfigured(),
   };
 }
 
@@ -211,7 +235,8 @@ async function convertChapterToDisk(opts: {
   const bookAudioDir = ensureBookAudioDir(opts.book.id);
   if (!bookAudioDir) throw new Error('Invalid audio directory path');
 
-  const chunks = splitTextIntoChunks(chapter.text, 1400);
+  const provider = settings.ttsProvider;
+  const chunks = splitTextIntoChunks(chapter.text, provider === 'local' ? 1800 : 3000);
   if (chunks.length === 0) throw new Error('Chapter text is empty');
 
   const resolved = resolveVoiceForSynthesis(opts.voice, customVoices, opts.pitch);
@@ -219,18 +244,50 @@ async function convertChapterToDisk(opts: {
   const pcmParts: Buffer[] = [];
   for (let i = 0; i < chunks.length; i++) {
     opts.onProgress?.(i, chunks.length);
-    const wavOrPcm = await synthesizeTextToWavBuffer({
-      text: chunks[i],
-      voice: resolved.baseVoice,
-      language: resolved.language,
-      style: opts.style,
-      speed: opts.speed,
-      pitch: resolved.effectivePitch,
-      extraStyleDirective: resolved.extraStyleDirective,
+    const limitCheck = checkSoftLimits(settings, provider);
+    if (!limitCheck.allowed) {
+      const err = new Error(limitCheck.reason) as Error & { isSoftLimit?: boolean; isDailySoftLimit?: boolean };
+      err.isSoftLimit = true;
+      err.isDailySoftLimit = Boolean(limitCheck.isDaily);
+      throw err;
+    }
+
+    let pcmChunk: Buffer;
+    if (provider === 'local') {
+      pcmChunk = await synthesizeWithLocalTts({
+        text: chunks[i],
+        voice: opts.voice,
+        speed: opts.speed,
+        settings,
+      });
+    } else {
+      const wavOrPcm = await synthesizeTextToWavBuffer({
+        text: chunks[i],
+        voice: resolved.baseVoice,
+        language: resolved.language,
+        style: opts.style,
+        speed: opts.speed,
+        pitch: resolved.effectivePitch,
+        extraStyleDirective: resolved.extraStyleDirective,
+        maxRetries: 4,
+        maxWaitMs: 65_000,
+      });
+      pcmChunk = stripWavHeaderIfPresent(wavOrPcm);
+    }
+
+    recordTtsRequest({
+      provider,
+      characters: chunks[i].length,
+      audioSeconds: computeWavDurationSeconds(pcmChunk.length),
     });
-    pcmParts.push(stripWavHeaderIfPresent(wavOrPcm));
+
+    pcmParts.push(pcmChunk);
     if (i < chunks.length - 1) {
       pcmParts.push(Buffer.alloc(24000 * 2 * 0.25));
+      if (provider === 'gemini') {
+        // Gentle pacing between chunk requests reduces RPM rate-limit spikes
+        await sleepWithSignal(1200);
+      }
     }
     opts.onProgress?.(i + 1, chunks.length);
   }
@@ -331,18 +388,34 @@ async function processQueue(): Promise<void> {
         nextJob.progress = 100;
         nextJob.updatedAt = new Date().toISOString();
       } catch (err) {
+        const typedErr = err as { isSoftLimit?: boolean; isDailySoftLimit?: boolean };
         const formatted = formatGeminiError(err);
         chapter.status = 'error';
-        chapter.error = formatted.message;
+        chapter.error = typedErr.isSoftLimit ? (err instanceof Error ? err.message : formatted.message) : formatted.message;
         chapter.updatedAt = new Date().toISOString();
 
         nextJob.status = 'error';
-        nextJob.error = formatted.message;
+        nextJob.error = chapter.error;
         nextJob.updatedAt = new Date().toISOString();
+
+        if (formatted.isRateLimit && settings.ttsProvider === 'gemini') {
+          recordRateLimitHit({
+            retryAfterMs: parseRetryAfterMs(err),
+            message: formatted.message,
+          });
+        }
+        if (formatted.isDailyQuota || (typedErr.isSoftLimit && settings.pauseOnSoftLimit)) {
+          queueState.paused = true;
+        } else if (formatted.isRateLimit) {
+          await sleepWithSignal(5000);
+        }
       }
 
       persistState();
       broadcastSnapshot();
+      if (!queueState.paused && queueState.jobs.some((j) => j.status === 'queued')) {
+        await sleepWithSignal(settings.ttsProvider === 'local' ? 250 : 1500);
+      }
     }
   } finally {
     workerActive = false;
@@ -603,7 +676,7 @@ async function startServer() {
     res.json({
       voices: getAllVoiceOptions(customVoices),
       styles: STYLE_PRESETS,
-      apiConfigured: hasGeminiApiKey(),
+      apiConfigured: isTtsConfigured(),
     });
   });
 
@@ -624,15 +697,42 @@ async function startServer() {
           ? text.trim().slice(0, 280)
           : voiceInfo.sampleLine;
 
-      const wav = await synthesizeTextToWavBuffer({
-        text: sampleText,
-        voice: resolved.baseVoice,
-        language: resolved.language,
-        style: validStyle,
-        speed: safeSpeed,
-        pitch: resolved.effectivePitch,
-        extraStyleDirective: resolved.extraStyleDirective,
-      });
+      const provider = settings.ttsProvider;
+      const limitCheck = checkSoftLimits(settings, provider);
+      if (!limitCheck.allowed) {
+        return res.status(429).json({ error: limitCheck.reason });
+      }
+
+      let wav: Buffer;
+      if (provider === 'local') {
+        const pcm = await synthesizeWithLocalTts({
+          text: sampleText,
+          voice: voiceInfo.id,
+          speed: safeSpeed,
+          settings,
+        });
+        wav = wrapPcmInWav(pcm);
+        recordTtsRequest({
+          provider: 'local',
+          characters: sampleText.length,
+          audioSeconds: computeWavDurationSeconds(pcm.length),
+        });
+      } else {
+        wav = await synthesizeTextToWavBuffer({
+          text: sampleText,
+          voice: resolved.baseVoice,
+          language: resolved.language,
+          style: validStyle,
+          speed: safeSpeed,
+          pitch: resolved.effectivePitch,
+          extraStyleDirective: resolved.extraStyleDirective,
+        });
+        recordTtsRequest({
+          provider: 'gemini',
+          characters: sampleText.length,
+          audioSeconds: computeWavDurationSeconds(stripWavHeaderIfPresent(wav).length),
+        });
+      }
 
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Content-Length', String(wav.length));
@@ -640,6 +740,12 @@ async function startServer() {
       res.send(wav);
     } catch (err) {
       const formatted = formatGeminiError(err);
+      if (formatted.isRateLimit && settings.ttsProvider === 'gemini') {
+        recordRateLimitHit({
+          retryAfterMs: parseRetryAfterMs(err),
+          message: formatted.message,
+        });
+      }
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
@@ -1202,14 +1308,25 @@ async function startServer() {
     const safeSpeed = speed !== undefined ? clamp(Number(speed), 0.6, 1.8) : book.speed;
     const safePitch = pitch !== undefined ? clamp(Number(pitch), -6, 6) : book.pitch;
 
-    if (!hasGeminiApiKey()) {
+    const provider = settings.ttsProvider;
+    if (provider === 'local') {
+      const urlCheck = validateLocalTtsUrl(settings.localTtsUrl);
+      if (!urlCheck.ok) {
+        return res.status(503).json({ error: urlCheck.error });
+      }
+    } else if (!hasGeminiApiKey()) {
       return res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets or your Docker environment.',
+        error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets, your Docker environment, or switch to a local TTS server in Settings.',
       });
     }
 
+    const preCheck = checkSoftLimits(settings, provider);
+    if (!preCheck.allowed) {
+      return res.status(429).json({ error: preCheck.reason });
+    }
+
     const resolved = resolveVoiceForSynthesis(selectedVoice, customVoices, safePitch);
-    const chunks = splitTextIntoChunks(chapter.text, 1200);
+    const chunks = splitTextIntoChunks(chapter.text, provider === 'local' ? 1800 : 2400);
     const abortController = new AbortController();
     req.on('close', () => {
       if (!res.writableEnded) abortController.abort();
@@ -1231,18 +1348,42 @@ async function startServer() {
     try {
       for (let i = 0; i < chunks.length; i++) {
         if (abortController.signal.aborted) break;
-        const pcm = await streamTextToPcm({
-          text: chunks[i],
-          voice: resolved.baseVoice,
-          language: resolved.language,
-          style: safeStyle,
-          speed: safeSpeed,
-          pitch: resolved.effectivePitch,
-          extraStyleDirective: resolved.extraStyleDirective,
-          signal: abortController.signal,
-          onChunk: (buf) => {
-            if (!abortController.signal.aborted && !res.writableEnded) res.write(buf);
-          },
+        const limitCheck = checkSoftLimits(settings, provider);
+        if (!limitCheck.allowed) {
+          throw new Error(limitCheck.reason);
+        }
+
+        let pcm: Buffer;
+        if (provider === 'local') {
+          pcm = await streamWithLocalTts({
+            text: chunks[i],
+            voice: selectedVoice,
+            speed: safeSpeed,
+            settings,
+            signal: abortController.signal,
+            onChunk: (buf) => {
+              if (!abortController.signal.aborted && !res.writableEnded) res.write(buf);
+            },
+          });
+        } else {
+          pcm = await streamTextToPcm({
+            text: chunks[i],
+            voice: resolved.baseVoice,
+            language: resolved.language,
+            style: safeStyle,
+            speed: safeSpeed,
+            pitch: resolved.effectivePitch,
+            extraStyleDirective: resolved.extraStyleDirective,
+            signal: abortController.signal,
+            onChunk: (buf) => {
+              if (!abortController.signal.aborted && !res.writableEnded) res.write(buf);
+            },
+          });
+        }
+        recordTtsRequest({
+          provider,
+          characters: chunks[i].length,
+          audioSeconds: computeWavDurationSeconds(pcm.length),
         });
         collectedPcm.push(pcm);
         if (i < chunks.length - 1 && !abortController.signal.aborted) {
@@ -1298,6 +1439,12 @@ async function startServer() {
       if (!res.writableEnded) res.end();
     } catch (err) {
       const formatted = formatGeminiError(err);
+      if (formatted.isRateLimit && provider === 'gemini') {
+        recordRateLimitHit({
+          retryAfterMs: parseRetryAfterMs(err),
+          message: formatted.message,
+        });
+      }
       chapter.status = chapter.audioFile ? 'ready' : 'error';
       chapter.error = formatted.message;
       persistState();
@@ -1465,12 +1612,36 @@ async function startServer() {
     }
   });
 
+  // ---------- Usage & Local TTS Diagnostics ----------
+  app.get('/api/usage', requireAuth, (_req, res) => {
+    res.json({
+      usage: getUsageSnapshot(),
+      ttsProvider: settings.ttsProvider,
+      dailyRequestLimit: settings.dailyRequestLimit,
+      rpmLimit: settings.rpmLimit,
+      pauseOnSoftLimit: settings.pauseOnSoftLimit,
+    });
+  });
+
+  app.post('/api/usage/reset', requireAdmin, (_req, res) => {
+    const usage = resetTodayUsage();
+    res.json({ usage });
+  });
+
+  app.post('/api/settings/test-local-tts', requireAdmin, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : settings.localTtsUrl;
+    const result = await testLocalTtsConnection(rawUrl);
+    res.json(result);
+  });
+
   // ---------- Admin Settings & DATA_DIR Management ----------
   app.get('/api/settings', requireAdmin, (_req, res) => {
     res.json({
       settings,
       storage: computeStorageStats(settings.dataDir),
       apiConfigured: hasGeminiApiKey(),
+      localTtsApiKeyConfigured: hasLocalTtsApiKey(),
+      usage: getUsageSnapshot(),
     });
   });
 
@@ -1485,6 +1656,13 @@ async function startServer() {
       defaultSpeed,
       defaultPitch,
       autoCacheOffline,
+      ttsProvider,
+      localTtsUrl,
+      localTtsModel,
+      localTtsVoice,
+      dailyRequestLimit,
+      rpmLimit,
+      pauseOnSoftLimit,
     } = req.body ?? {};
 
     if (typeof dataDir === 'string' && dataDir.trim()) {
@@ -1514,6 +1692,38 @@ async function startServer() {
       }
     }
 
+    if (localTtsUrl !== undefined) {
+      const rawUrl = typeof localTtsUrl === 'string' ? localTtsUrl.trim() : '';
+      if (rawUrl) {
+        const urlCheck = validateLocalTtsUrl(rawUrl);
+        if (!urlCheck.ok) {
+          return res.status(400).json({ error: urlCheck.error });
+        }
+        settings.localTtsUrl = urlCheck.baseUrl;
+      } else {
+        settings.localTtsUrl = '';
+      }
+    }
+
+    if (ttsProvider === 'local' || ttsProvider === 'gemini') {
+      settings.ttsProvider = ttsProvider;
+    }
+    if (typeof localTtsModel === 'string' && localTtsModel.trim()) {
+      settings.localTtsModel = localTtsModel.trim().slice(0, 120);
+    }
+    if (typeof localTtsVoice === 'string' && localTtsVoice.trim()) {
+      settings.localTtsVoice = localTtsVoice.trim().slice(0, 120);
+    }
+    if (dailyRequestLimit !== undefined) {
+      settings.dailyRequestLimit = Math.round(clamp(Number(dailyRequestLimit), 0, 100000));
+    }
+    if (rpmLimit !== undefined) {
+      settings.rpmLimit = Math.round(clamp(Number(rpmLimit), 0, 1000));
+    }
+    if (pauseOnSoftLimit !== undefined) {
+      settings.pauseOnSoftLimit = Boolean(pauseOnSoftLimit);
+    }
+
     if (maxUploadMb !== undefined) settings.maxUploadMb = Math.round(clamp(Number(maxUploadMb), 5, 500));
     if (maxBatchFiles !== undefined) settings.maxBatchFiles = Math.round(clamp(Number(maxBatchFiles), 1, 50));
     if (typeof defaultVoice === 'string' && isKnownVoice(defaultVoice)) settings.defaultVoice = defaultVoice;
@@ -1523,10 +1733,13 @@ async function startServer() {
     if (autoCacheOffline !== undefined) settings.autoCacheOffline = Boolean(autoCacheOffline);
 
     settings = saveSettings(settings);
+    broadcastSnapshot();
     res.json({
       settings,
       storage: computeStorageStats(settings.dataDir),
       apiConfigured: hasGeminiApiKey(),
+      localTtsApiKeyConfigured: hasLocalTtsApiKey(),
+      usage: getUsageSnapshot(),
     });
   });
 

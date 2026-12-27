@@ -11,8 +11,20 @@ services:
       - DATA_DIR=/app/data
       - CONFIG_DIR=/app/config
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - LOCAL_TTS_API_KEY=${LOCAL_TTS_API_KEY:-}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
     volumes:
       - ./data:/app/data
       - ./config:/app/config
+
+  # Optional local OpenAI-compatible TTS engine (no cloud quota limits).
+  # Uncomment below, run `docker compose up -d`, then select "Local TTS Server"
+  # in Settings > Engine & Usage with URL http://kokoro:8880
+  # kokoro:
+  #   image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+  #   container_name: foliovox-kokoro
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8880:8880"
+

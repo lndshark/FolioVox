@@ -22,6 +22,8 @@ export interface AuthStatusResponse {
   user: AuthUser | null;
 }
 
+export type TtsProvider = 'gemini' | 'local';
+
 export interface AppSettings {
   dataDir: string;
   maxUploadMb: number;
@@ -31,7 +33,44 @@ export interface AppSettings {
   defaultSpeed: number;
   defaultPitch: number;
   autoCacheOffline: boolean;
+  ttsProvider: TtsProvider;
+  localTtsUrl: string;
+  localTtsModel: string;
+  localTtsVoice: string;
+  dailyRequestLimit: number;
+  rpmLimit: number;
+  pauseOnSoftLimit: boolean;
   updatedAt: string;
+}
+
+export interface UsageDayRecord {
+  date: string;
+  requests: number;
+  geminiRequests: number;
+  localRequests: number;
+  characters: number;
+  audioSeconds: number;
+  rateLimitHits: number;
+}
+
+export interface UsageSnapshot {
+  today: UsageDayRecord;
+  requestsLastMinute: number;
+  totalRequests: number;
+  totalCharacters: number;
+  totalAudioSeconds: number;
+  history: UsageDayRecord[];
+  cooldownUntil: string | null;
+  lastRateLimitMessage: string | null;
+  updatedAt: string;
+}
+
+export interface LocalTtsTestResult {
+  ok: boolean;
+  message: string;
+  endpoint?: string;
+  latencyMs?: number;
+  voices?: string[];
 }
 
 export interface StorageStats {
