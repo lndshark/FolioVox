@@ -1,6 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Upload, X, FileText, Loader2, Check } from 'lucide-react';
-import type { Book, NarrationStyleId, StylePreset, VoiceId, VoiceOption } from '../types.ts';
+import type { Book, NarrationStyleId, StylePreset, TtsProvider, VoiceId, VoiceOption } from '../types.ts';
 import { formatBytes } from '../lib/format.ts';
 import { apiFetch } from '../lib/api.ts';
 
@@ -9,6 +9,8 @@ interface UploadModalProps {
   onClose: () => void;
   voices: VoiceOption[];
   styles: StylePreset[];
+  defaultVoice?: VoiceId;
+  ttsProvider?: TtsProvider;
   onUploaded: (created: Book[], autoConvert: boolean, errors: { fileName: string; error: string }[]) => void;
 }
 
@@ -17,18 +19,32 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   onClose,
   voices,
   styles,
+  defaultVoice,
+  ttsProvider = 'gemini',
   onUploaded,
 }) => {
+  const isLocal = ttsProvider === 'local';
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [isDragging, setIsDragging] = useState(false);
-  const [voice, setVoice] = useState<VoiceId>('Kore');
+  const [voice, setVoice] = useState<VoiceId>(defaultVoice || voices[0]?.id || 'Kore');
   const [style, setStyle] = useState<NarrationStyleId>('natural');
   const [speed, setSpeed] = useState(1.0);
   const [pitch, setPitch] = useState(0);
   const [autoConvert, setAutoConvert] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setVoice((prev) => {
+      if (defaultVoice && voices.some((v) => v.id === defaultVoice)) {
+        return voices.some((v) => v.id === prev) ? prev : defaultVoice;
+      }
+      if (voices.some((v) => v.id === prev)) return prev;
+      return defaultVoice || voices[0]?.id || prev;
+    });
+  }, [open, defaultVoice, voices]);
 
   if (!open) return null;
 
@@ -203,75 +219,101 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               >
                 {voices.map((v) => (
                   <option key={v.id} value={v.id}>
-                    {v.name} — {v.genderLabel}
-                    {v.kind === 'clone' ? ' (Clone)' : v.kind === 'model' ? ' (Model)' : ''}
+                    {isLocal
+                      ? `${v.name} (${v.id}) — ${v.genderLabel}`
+                      : `${v.name} — ${v.genderLabel}${v.kind === 'clone' ? ' (Clone)' : v.kind === 'model' ? ' (Model)' : ''}`}
                   </option>
                 ))}
               </select>
             </div>
 
-            <div>
-              <label htmlFor="upload-style" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Reading style
-              </label>
-              <select
-                id="upload-style"
-                value={style}
-                onChange={(e) => setStyle(e.target.value as NarrationStyleId)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40"
-              >
-                {styles.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {isLocal ? (
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <label htmlFor="upload-speed" className="font-medium text-slate-700 dark:text-slate-300">
+                    Speed
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {speed.toFixed(2)}×
+                  </span>
+                </div>
+                <input
+                  id="upload-speed"
+                  type="range"
+                  min={0.6}
+                  max={1.8}
+                  step={0.05}
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  className="folio-range w-full mt-2"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="upload-style" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Reading style
+                </label>
+                <select
+                  id="upload-style"
+                  value={style}
+                  onChange={(e) => setStyle(e.target.value as NarrationStyleId)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40"
+                >
+                  {styles.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="upload-speed" className="font-medium text-slate-700 dark:text-slate-300">
-                  Speed
-                </label>
-                <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {speed.toFixed(2)}×
-                </span>
+          {!isLocal && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <label htmlFor="upload-speed" className="font-medium text-slate-700 dark:text-slate-300">
+                    Speed
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {speed.toFixed(2)}×
+                  </span>
+                </div>
+                <input
+                  id="upload-speed"
+                  type="range"
+                  min={0.6}
+                  max={1.8}
+                  step={0.05}
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  className="folio-range w-full"
+                />
               </div>
-              <input
-                id="upload-speed"
-                type="range"
-                min={0.6}
-                max={1.8}
-                step={0.05}
-                value={speed}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-                className="folio-range w-full"
-              />
-            </div>
 
-            <div>
-              <div className="flex items-center justify-between text-xs mb-1.5">
-                <label htmlFor="upload-pitch" className="font-medium text-slate-700 dark:text-slate-300">
-                  Pitch
-                </label>
-                <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {pitch > 0 ? `+${pitch}` : pitch} st
-                </span>
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <label htmlFor="upload-pitch" className="font-medium text-slate-700 dark:text-slate-300">
+                    Pitch
+                  </label>
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {pitch > 0 ? `+${pitch}` : pitch} st
+                  </span>
+                </div>
+                <input
+                  id="upload-pitch"
+                  type="range"
+                  min={-6}
+                  max={6}
+                  step={1}
+                  value={pitch}
+                  onChange={(e) => setPitch(Number(e.target.value))}
+                  className="folio-range w-full"
+                />
               </div>
-              <input
-                id="upload-pitch"
-                type="range"
-                min={-6}
-                max={6}
-                step={1}
-                value={pitch}
-                onChange={(e) => setPitch(Number(e.target.value))}
-                className="folio-range w-full"
-              />
             </div>
-          </div>
+          )}
 
           <label className="flex items-center gap-3 cursor-pointer select-none pt-1">
             <button

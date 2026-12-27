@@ -17,7 +17,12 @@ import {
   mergeChaptersToM4b,
 } from './server/audio.ts';
 import {
+  buildLocalVoiceCatalog,
+  createVoiceStudioProfile,
+  deleteVoiceStudioProfile,
   hasLocalTtsApiKey,
+  invalidateLocalVoicesCache,
+  isSafeLocalVoiceId,
   streamWithLocalTts,
   synthesizeWithLocalTts,
   testLocalTtsConnection,
@@ -173,8 +178,11 @@ function persistCustomVoices(): void {
 
 reloadDataStore();
 
-// Helper to check built-in or custom voice ID
+// Helper to check built-in, custom, or valid local TTS voice ID
 function isKnownVoice(voiceId: string): boolean {
+  if (settings.ttsProvider === 'local' && isSafeLocalVoiceId(voiceId)) {
+    return true;
+  }
   return getAllVoiceOptions(customVoices).some((v) => v.id === voiceId);
 }
 
@@ -672,32 +680,46 @@ async function startServer() {
   });
 
   // ---------- Voices, Voice Cloning & Uploaded Models ----------
-  app.get('/api/voices', requireAuth, (_req, res) => {
+  app.get('/api/voices', requireAuth, async (req, res) => {
+    const forceRefresh = req.query.refresh === '1';
+    if (settings.ttsProvider === 'local') {
+      const localCatalog = await buildLocalVoiceCatalog(settings, forceRefresh);
+      const localModels = getAllVoiceOptions(customVoices).filter((v) => v.kind === 'model');
+      return res.json({
+        voices: [...localCatalog.voices, ...localModels],
+        styles: STYLE_PRESETS,
+        apiConfigured: isTtsConfigured(),
+        ttsProvider: 'local',
+        localTtsModel: settings.localTtsModel,
+        localTtsUrl: settings.localTtsUrl,
+        localTtsVoice: settings.localTtsVoice,
+        localVoicesSource: localCatalog.source,
+        localServerKind: localCatalog.serverKind,
+        localEngines: localCatalog.engines,
+      });
+    }
+
     res.json({
       voices: getAllVoiceOptions(customVoices),
       styles: STYLE_PRESETS,
       apiConfigured: isTtsConfigured(),
+      ttsProvider: 'gemini',
+      localTtsModel: settings.localTtsModel,
+      localTtsUrl: settings.localTtsUrl,
+      localTtsVoice: settings.localTtsVoice,
     });
   });
 
   app.post('/api/voices/preview', requireAuth, async (req, res) => {
     try {
       const { voice, style, speed, pitch, text } = req.body ?? {};
-      const voiceId = typeof voice === 'string' ? voice : 'Kore';
+      const provider = settings.ttsProvider;
+      const requestedVoice = typeof voice === 'string' ? voice.trim() : '';
       const validStyle: NarrationStyleId =
         typeof style === 'string' && isValidStyle(style) ? style : 'natural';
       const safeSpeed = clamp(Number(speed ?? 1), 0.6, 1.8);
       const safePitch = clamp(Number(pitch ?? 0), -6, 6);
 
-      const allVoices = getAllVoiceOptions(customVoices);
-      const voiceInfo = allVoices.find((v) => v.id === voiceId) || allVoices[0];
-      const resolved = resolveVoiceForSynthesis(voiceInfo.id, customVoices, safePitch);
-      const sampleText =
-        typeof text === 'string' && text.trim().length > 0
-          ? text.trim().slice(0, 280)
-          : voiceInfo.sampleLine;
-
-      const provider = settings.ttsProvider;
       const limitCheck = checkSoftLimits(settings, provider);
       if (!limitCheck.allowed) {
         return res.status(429).json({ error: limitCheck.reason });
@@ -705,9 +727,17 @@ async function startServer() {
 
       let wav: Buffer;
       if (provider === 'local') {
+        const localVoiceId =
+          requestedVoice && isSafeLocalVoiceId(requestedVoice)
+            ? requestedVoice
+            : (settings.localTtsVoice || 'default').trim() || 'default';
+        const sampleText =
+          typeof text === 'string' && text.trim().length > 0
+            ? text.trim().slice(0, 280)
+            : 'Every morning brought a quiet invitation to see the familiar harbor in new light.';
         const pcm = await synthesizeWithLocalTts({
           text: sampleText,
-          voice: voiceInfo.id,
+          voice: localVoiceId,
           speed: safeSpeed,
           settings,
         });
@@ -718,6 +748,14 @@ async function startServer() {
           audioSeconds: computeWavDurationSeconds(pcm.length),
         });
       } else {
+        const voiceId = requestedVoice || 'Kore';
+        const allVoices = getAllVoiceOptions(customVoices);
+        const voiceInfo = allVoices.find((v) => v.id === voiceId) || allVoices[0];
+        const resolved = resolveVoiceForSynthesis(voiceInfo.id, customVoices, safePitch);
+        const sampleText =
+          typeof text === 'string' && text.trim().length > 0
+            ? text.trim().slice(0, 280)
+            : voiceInfo.sampleLine;
         wav = await synthesizeTextToWavBuffer({
           text: sampleText,
           voice: resolved.baseVoice,
@@ -747,6 +785,134 @@ async function startServer() {
         });
       }
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // VoiceStudio proxy: clone a voice profile from reference audio
+  app.post('/api/voices/voicestudio/clone', requireAuth, (req, res) => {
+    voiceSampleUpload.single('sample')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        return res.status(400).json({ error: uploadErr.message || 'Reference audio upload failed.' });
+      }
+      if (settings.ttsProvider !== 'local') {
+        return res.status(400).json({ error: 'Switch to Local TTS (VoiceStudio) in Settings first.' });
+      }
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ error: 'Please upload or record a reference audio sample.' });
+      }
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+      if (!name) {
+        return res.status(400).json({ error: 'Please provide a name for this voice profile.' });
+      }
+
+      try {
+        const created = await createVoiceStudioProfile({
+          settings,
+          name,
+          kind: 'clone',
+          refAudioBuffer: file.buffer,
+          refAudioName: file.originalname,
+          refAudioMime: file.mimetype?.startsWith('audio/') ? file.mimetype.split(';')[0] : 'audio/wav',
+          refText: typeof req.body?.refText === 'string' ? req.body.refText : undefined,
+          instruct: typeof req.body?.instruct === 'string' ? req.body.instruct : undefined,
+          language: typeof req.body?.language === 'string' ? req.body.language : 'Auto',
+        });
+
+        const localCatalog = await buildLocalVoiceCatalog(settings, true);
+        const localModels = getAllVoiceOptions(customVoices).filter((v) => v.kind === 'model');
+        res.status(201).json({
+          profile: created,
+          voices: [...localCatalog.voices, ...localModels],
+          styles: STYLE_PRESETS,
+          apiConfigured: isTtsConfigured(),
+          ttsProvider: 'local',
+          localTtsModel: settings.localTtsModel,
+          localTtsUrl: settings.localTtsUrl,
+          localTtsVoice: settings.localTtsVoice,
+          localVoicesSource: localCatalog.source,
+          localServerKind: localCatalog.serverKind,
+          localEngines: localCatalog.engines,
+        });
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Failed to create VoiceStudio clone profile.',
+        });
+      }
+    });
+  });
+
+  // VoiceStudio proxy: design a synthetic voice profile via vd_states
+  app.post('/api/voices/voicestudio/design', requireAuth, async (req, res) => {
+    if (settings.ttsProvider !== 'local') {
+      return res.status(400).json({ error: 'Switch to Local TTS (VoiceStudio) in Settings first.' });
+    }
+    const { name, vdStates, instruct, language, seed } = req.body ?? {};
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Please provide a name for this designed voice.' });
+    }
+
+    try {
+      const created = await createVoiceStudioProfile({
+        settings,
+        name: cleanName,
+        kind: 'design',
+        vdStates: vdStates && typeof vdStates === 'object' ? (vdStates as Record<string, string>) : undefined,
+        instruct: typeof instruct === 'string' ? instruct : undefined,
+        language: typeof language === 'string' ? language : 'Auto',
+        seed: seed !== undefined && Number.isFinite(Number(seed)) ? Number(seed) : 42,
+      });
+
+      const localCatalog = await buildLocalVoiceCatalog(settings, true);
+      const localModels = getAllVoiceOptions(customVoices).filter((v) => v.kind === 'model');
+      res.status(201).json({
+        profile: created,
+        voices: [...localCatalog.voices, ...localModels],
+        styles: STYLE_PRESETS,
+        apiConfigured: isTtsConfigured(),
+        ttsProvider: 'local',
+        localTtsModel: settings.localTtsModel,
+        localTtsUrl: settings.localTtsUrl,
+        localTtsVoice: settings.localTtsVoice,
+        localVoicesSource: localCatalog.source,
+        localServerKind: localCatalog.serverKind,
+        localEngines: localCatalog.engines,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to create VoiceStudio designed profile.',
+      });
+    }
+  });
+
+  // VoiceStudio proxy: delete a saved VoiceStudio profile
+  app.delete('/api/voices/voicestudio/:id', requireAuth, async (req, res) => {
+    const id = req.params.id;
+    if (!isSafeLocalVoiceId(id)) {
+      return res.status(400).json({ error: 'Invalid VoiceStudio profile ID.' });
+    }
+    try {
+      await deleteVoiceStudioProfile({ settings, profileId: id });
+      const localCatalog = await buildLocalVoiceCatalog(settings, true);
+      const localModels = getAllVoiceOptions(customVoices).filter((v) => v.kind === 'model');
+      res.json({
+        deleted: true,
+        voices: [...localCatalog.voices, ...localModels],
+        styles: STYLE_PRESETS,
+        apiConfigured: isTtsConfigured(),
+        ttsProvider: 'local',
+        localTtsModel: settings.localTtsModel,
+        localTtsUrl: settings.localTtsUrl,
+        localTtsVoice: settings.localTtsVoice,
+        localVoicesSource: localCatalog.source,
+        localServerKind: localCatalog.serverKind,
+        localEngines: localCatalog.engines,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to delete VoiceStudio profile.',
+      });
     }
   });
 
@@ -1692,6 +1858,7 @@ async function startServer() {
       }
     }
 
+    let invalidateLocalCache = false;
     if (localTtsUrl !== undefined) {
       const rawUrl = typeof localTtsUrl === 'string' ? localTtsUrl.trim() : '';
       if (rawUrl) {
@@ -1699,21 +1866,31 @@ async function startServer() {
         if (!urlCheck.ok) {
           return res.status(400).json({ error: urlCheck.error });
         }
+        if (settings.localTtsUrl !== urlCheck.baseUrl) invalidateLocalCache = true;
         settings.localTtsUrl = urlCheck.baseUrl;
       } else {
+        if (settings.localTtsUrl !== '') invalidateLocalCache = true;
         settings.localTtsUrl = '';
       }
     }
 
     if (ttsProvider === 'local' || ttsProvider === 'gemini') {
+      if (settings.ttsProvider !== ttsProvider) invalidateLocalCache = true;
       settings.ttsProvider = ttsProvider;
     }
     if (typeof localTtsModel === 'string' && localTtsModel.trim()) {
-      settings.localTtsModel = localTtsModel.trim().slice(0, 120);
+      const nextModel = localTtsModel.trim().slice(0, 120);
+      if (settings.localTtsModel !== nextModel) invalidateLocalCache = true;
+      settings.localTtsModel = nextModel;
     }
     if (typeof localTtsVoice === 'string' && localTtsVoice.trim()) {
-      settings.localTtsVoice = localTtsVoice.trim().slice(0, 120);
+      const nextVoice = localTtsVoice.trim().slice(0, 120);
+      if (!isSafeLocalVoiceId(nextVoice)) {
+        return res.status(400).json({ error: 'Invalid local voice ID format.' });
+      }
+      settings.localTtsVoice = nextVoice;
     }
+    if (invalidateLocalCache) invalidateLocalVoicesCache();
     if (dailyRequestLimit !== undefined) {
       settings.dailyRequestLimit = Math.round(clamp(Number(dailyRequestLimit), 0, 100000));
     }

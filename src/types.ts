@@ -24,6 +24,15 @@ export interface AuthStatusResponse {
 
 export type TtsProvider = 'gemini' | 'local';
 
+export type LocalServerKind = 'voicestudio' | 'kokoro' | 'generic';
+
+export interface LocalTtsEngineInfo {
+  id: string;
+  name: string;
+  cloning?: boolean;
+  devices?: string[];
+}
+
 export interface AppSettings {
   dataDir: string;
   maxUploadMb: number;
@@ -71,6 +80,8 @@ export interface LocalTtsTestResult {
   endpoint?: string;
   latencyMs?: number;
   voices?: string[];
+  serverKind?: LocalServerKind;
+  engines?: LocalTtsEngineInfo[];
 }
 
 export interface StorageStats {
@@ -93,8 +104,12 @@ export interface VoiceOption {
   bestFor: string;
   sampleLine: string;
   kind?: 'builtin' | 'clone' | 'model';
+  profileKind?: 'profile' | 'alias' | 'clone' | 'design';
   baseVoice?: BaseVoiceId;
   language?: string;
+  accent?: string;
+  gender?: 'female' | 'male' | 'neutral';
+  instruct?: string;
   styleDirective?: string;
   pitchOffset?: number;
   referenceTranscript?: string;
@@ -107,6 +122,19 @@ export interface VoiceOption {
   sampleMime?: string;
   notes?: string;
   createdAt?: string;
+}
+
+export interface VoicesResponse {
+  voices: VoiceOption[];
+  styles: StylePreset[];
+  apiConfigured: boolean;
+  ttsProvider: TtsProvider;
+  localTtsModel?: string;
+  localTtsUrl?: string;
+  localTtsVoice?: string;
+  localVoicesSource?: 'live' | 'catalog';
+  localServerKind?: LocalServerKind;
+  localEngines?: LocalTtsEngineInfo[];
 }
 
 export interface StylePreset {

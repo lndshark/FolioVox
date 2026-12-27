@@ -25,9 +25,13 @@ import type {
   Book,
   Chapter,
   LibrarySnapshot,
+  LocalServerKind,
+  LocalTtsEngineInfo,
   QueueState,
   StylePreset,
+  TtsProvider,
   VoiceOption,
+  VoicesResponse,
 } from './types.ts';
 import { BookCover } from './components/BookCover.tsx';
 import { BookDetailView } from './components/BookDetailView.tsx';
@@ -229,6 +233,13 @@ export default function App() {
   const [voices, setVoices] = useState<VoiceOption[]>(DEFAULT_VOICES);
   const [styles, setStyles] = useState<StylePreset[]>(DEFAULT_STYLES);
   const [apiConfigured, setApiConfigured] = useState(true);
+  const [ttsProvider, setTtsProvider] = useState<TtsProvider>('gemini');
+  const [localTtsModel, setLocalTtsModel] = useState<string>('');
+  const [localTtsUrl, setLocalTtsUrl] = useState<string>('');
+  const [localTtsVoice, setLocalTtsVoice] = useState<string>('');
+  const [localVoicesSource, setLocalVoicesSource] = useState<'live' | 'catalog' | undefined>(undefined);
+  const [localServerKind, setLocalServerKind] = useState<LocalServerKind | undefined>(undefined);
+  const [localEngines, setLocalEngines] = useState<LocalTtsEngineInfo[] | undefined>(undefined);
   const [loadingLibrary, setLoadingLibrary] = useState(true);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -281,6 +292,51 @@ export default function App() {
     }
   }, [applySnapshot]);
 
+  const applyVoicesResponse = useCallback((vData: VoicesResponse) => {
+    if (Array.isArray(vData.voices)) setVoices(vData.voices);
+    if (Array.isArray(vData.styles)) setStyles(vData.styles);
+    if (typeof vData.apiConfigured === 'boolean') setApiConfigured(vData.apiConfigured);
+    setTtsProvider(vData.ttsProvider === 'local' ? 'local' : 'gemini');
+    setLocalTtsModel(vData.localTtsModel || '');
+    setLocalTtsUrl(vData.localTtsUrl || '');
+    setLocalTtsVoice(vData.localTtsVoice || '');
+    setLocalVoicesSource(vData.localVoicesSource);
+    setLocalServerKind(vData.localServerKind);
+    setLocalEngines(vData.localEngines);
+  }, []);
+
+  const refreshVoices = useCallback(
+    async (force = false) => {
+      const res = await apiFetch(force ? '/api/voices?refresh=1' : '/api/voices');
+      if (!res.ok) throw new Error('Failed to load voices.');
+      applyVoicesResponse((await res.json()) as VoicesResponse);
+    },
+    [applyVoicesResponse],
+  );
+
+  const handleSetDefaultLocalVoice = useCallback(
+    async (voiceId: string) => {
+      try {
+        const res = await apiFetch('/api/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ localTtsVoice: voiceId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || 'Could not update default local voice.', 'error');
+          return;
+        }
+        setLocalTtsVoice(voiceId);
+        await refreshVoices(false).catch(() => undefined);
+        showToast(`Default local voice set to ${voiceId}.`);
+      } catch {
+        showToast('Network error while saving default voice.', 'error');
+      }
+    },
+    [refreshVoices, showToast],
+  );
+
   // Load library & voices once signed in + authenticated fetch-based SSE stream with reconnect
   useEffect(() => {
     if (!currentUser) return;
@@ -299,9 +355,7 @@ export default function App() {
           applySnapshot((await libRes.json()) as LibrarySnapshot);
         }
         if (!cancelled && voiceRes.ok) {
-          const vData = await voiceRes.json();
-          if (Array.isArray(vData.voices)) setVoices(vData.voices);
-          if (Array.isArray(vData.styles)) setStyles(vData.styles);
+          applyVoicesResponse((await voiceRes.json()) as VoicesResponse);
         }
       } catch {
         const cached = await getCachedBooksMetadata();
@@ -1589,7 +1643,18 @@ export default function App() {
               voices={voices}
               styles={styles}
               apiConfigured={apiConfigured}
+              ttsProvider={ttsProvider}
+              localTtsModel={localTtsModel}
+              localTtsUrl={localTtsUrl}
+              localTtsVoice={localTtsVoice}
+              localVoicesSource={localVoicesSource}
+              localServerKind={localServerKind}
+              localEngines={localEngines}
+              isAdmin={currentUser.role === 'admin'}
               onVoicesChange={setVoices}
+              onLocalVoicesUpdated={applyVoicesResponse}
+              onRefreshVoices={refreshVoices}
+              onSetDefaultLocalVoice={handleSetDefaultLocalVoice}
               onNotify={showToast}
             />
           ) : activeTab === 'settings' ? (
@@ -1599,17 +1664,9 @@ export default function App() {
               styles={styles}
               onNotify={showToast}
               onSettingsSaved={() => {
-                // Reload library after potential DATA_DIR switch
-                void apiFetch('/api/library')
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((snap) => {
-                    if (snap) applySnapshot(snap as LibrarySnapshot);
-                  });
-                void apiFetch('/api/voices')
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((d) => {
-                    if (d && Array.isArray(d.voices)) setVoices(d.voices);
-                  });
+                // Reload library and voice catalog after DATA_DIR or TTS engine changes
+                void refreshLibrary();
+                void refreshVoices(true).catch(() => undefined);
               }}
             />
           ) : (
@@ -1677,6 +1734,12 @@ export default function App() {
         onClose={() => setUploadOpen(false)}
         voices={voices}
         styles={styles}
+        defaultVoice={
+          ttsProvider === 'local'
+            ? localTtsVoice || (localServerKind === 'voicestudio' ? 'default' : voices[0]?.id)
+            : 'Kore'
+        }
+        ttsProvider={ttsProvider}
         onUploaded={(created, autoConvert, errors) => {
           if (created.length > 0) {
             setBooks((prev) => {
