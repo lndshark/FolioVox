@@ -180,13 +180,13 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'audiobook';
-                    void downloadWithAuth(`/api/books/${book.id}/export`, `${slug}-audiobook.zip`);
+                    const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
+                    void downloadWithAuth(`/api/books/${book.id}/export`, `${slug}.m4b`);
                   }}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Download className="w-4 h-4" />
-                  Download ZIP
+                  Download M4B
                 </button>
               </>
             )}
@@ -311,7 +311,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
             Chapters
           </h2>
           <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            Stream plays immediately or convert to save WAV files
+            Stream plays immediately or convert to save M4B files
           </span>
         </div>
 
@@ -453,14 +453,14 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const slug = book.title.replace(/[^a-z0-9]+/gi, '-') || 'chapter';
+                            const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'chapter';
                             void downloadWithAuth(
-                              `/api/books/${book.id}/chapters/${chapter.index}/audio`,
-                              `${slug}-ch${chapter.index + 1}.wav`,
+                              `/api/books/${book.id}/chapters/${chapter.index}/audio?download=1`,
+                              `${slug}-ch${chapter.index + 1}.m4b`,
                             );
                           }}
-                          title="Download chapter WAV"
-                          aria-label="Download chapter WAV"
+                          title="Download chapter M4B"
+                          aria-label="Download chapter M4B"
                           className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         >
                           <Download className="w-4 h-4" />

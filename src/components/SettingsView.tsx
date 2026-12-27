@@ -304,7 +304,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Library storage directory
               </h2>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Controls where uploaded EPUBs, extracted covers, generated chapter WAVs, custom voice samples, and uploaded voice models are saved.
+                Controls where uploaded EPUBs, extracted covers, generated chapter M4Bs, custom voice samples, and uploaded voice models are saved.
               </p>
             </div>
 
@@ -403,7 +403,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-slate-800">
                 {[
-                  ['Audio WAVs', storage.audioBytes],
+                  ['Audio M4Bs', storage.audioBytes],
                   ['EPUB sources', storage.epubsBytes],
                   ['Voice models', storage.modelsBytes],
                   ['Voice samples', storage.voicesBytes],

@@ -104,7 +104,7 @@ export const SelfHostView: React.FC<SelfHostViewProps> = ({
                 Deploy with Docker
               </h2>
               <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-                Persists EPUB uploads, covers, generated WAVs, and queue state in <code className="font-mono text-xs">/app/data</code>.
+                Persists EPUB uploads, covers, generated M4Bs, and queue state in <code className="font-mono text-xs">/app/data</code>.
               </p>
             </div>
           </div>

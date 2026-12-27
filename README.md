@@ -11,7 +11,7 @@ Convert EPUB (or TXT) books into natural-sounding audiobooks with on-the-fly str
 docker compose up -d --build
 ```
 
-3. Open `http://localhost:3000` in your browser. All uploaded EPUBs, extracted covers, generated chapter WAVs, and queue history persist under `./data` (mounted to `/app/data`).
+3. Open `http://localhost:3000` in your browser. All uploaded EPUBs, extracted covers, generated chapter M4Bs, and queue history persist under `./data` (mounted to `/app/data`).
 
 ## Local Development
 

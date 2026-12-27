@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Upload, X, FileText, Loader2, Check } from 'lucide-react';
-import type { NarrationStyleId, StylePreset, VoiceId, VoiceOption } from '../types.ts';
+import type { Book, NarrationStyleId, StylePreset, VoiceId, VoiceOption } from '../types.ts';
 import { formatBytes } from '../lib/format.ts';
 import { apiFetch } from '../lib/api.ts';
 
@@ -9,7 +9,7 @@ interface UploadModalProps {
   onClose: () => void;
   voices: VoiceOption[];
   styles: StylePreset[];
-  onUploaded: (createdCount: number, autoConvert: boolean, errors: { fileName: string; error: string }[]) => void;
+  onUploaded: (created: Book[], autoConvert: boolean, errors: { fileName: string; error: string }[]) => void;
 }
 
 export const UploadModal: React.FC<UploadModalProps> = ({
@@ -89,7 +89,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       setFiles([]);
       setSubmitting(false);
-      onUploaded(data.created?.length || 0, autoConvert, data.errors || []);
+      onUploaded((data.created || []) as Book[], autoConvert, data.errors || []);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error while uploading.');

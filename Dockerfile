@@ -14,7 +14,7 @@ ENV PORT=3000
 ENV DATA_DIR=/app/data
 ENV CONFIG_DIR=/app/config
 
-RUN apk add --no-cache su-exec
+RUN apk add --no-cache su-exec ffmpeg
 
 # Copy production dependencies and built artifacts
 COPY package.json package-lock.json* ./

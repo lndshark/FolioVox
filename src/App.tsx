@@ -270,10 +270,22 @@ export default function App() {
     void cacheBooksMetadata(snap.books || []);
   }, []);
 
-  // Load library & voices once signed in + authenticated fetch-based SSE stream
+  const refreshLibrary = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/library');
+      if (res.ok) {
+        applySnapshot((await res.json()) as LibrarySnapshot);
+      }
+    } catch {
+      // Keep current state when offline or transient failure occurs
+    }
+  }, [applySnapshot]);
+
+  // Load library & voices once signed in + authenticated fetch-based SSE stream with reconnect
   useEffect(() => {
     if (!currentUser) return;
     let cancelled = false;
+    let reconnectTimer: number | null = null;
     const sseAbort = new AbortController();
 
     const loadInitial = async () => {
@@ -301,10 +313,15 @@ export default function App() {
     };
 
     const connectSSE = async () => {
-      if (!isOnline) return;
+      if (!isOnline || cancelled) return;
       try {
         const res = await apiFetch('/api/events', { signal: sseAbort.signal });
-        if (!res.ok || !res.body) return;
+        if (!res.ok || !res.body) {
+          if (!cancelled && isOnline) {
+            reconnectTimer = window.setTimeout(() => void connectSSE(), 3000);
+          }
+          return;
+        }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -329,7 +346,10 @@ export default function App() {
           }
         }
       } catch {
-        // Stream closed on unmount/logout/offline
+        // Stream closed on unmount/logout/offline or transient drop
+      }
+      if (!cancelled && isOnline && !sseAbort.signal.aborted) {
+        reconnectTimer = window.setTimeout(() => void connectSSE(), 2000);
       }
     };
 
@@ -338,6 +358,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       sseAbort.abort();
     };
   }, [currentUser, isOnline, applySnapshot]);
@@ -694,15 +715,26 @@ export default function App() {
         }
 
         if (!abort.signal.aborted && collectedChunks.length > 0) {
-          const wavBlob = pcm16ChunksToWavBlob(collectedChunks, STREAM_SAMPLE_RATE);
+          const fallbackWavBlob = pcm16ChunksToWavBlob(collectedChunks, STREAM_SAMPLE_RATE);
           let totalBytes = 0;
           for (const c of collectedChunks) totalBytes += c.byteLength;
           const totalSec = totalBytes / (STREAM_SAMPLE_RATE * 2);
           setDuration(totalSec);
 
-          void saveOfflineChapter(book.id, chapter.index, wavBlob, totalSec).then(() => {
-            void refreshOfflineIndex();
-          });
+          void (async () => {
+            await refreshLibrary();
+            let blobToCache: Blob = fallbackWavBlob;
+            try {
+              const m4bRes = await apiFetch(`/api/books/${book.id}/chapters/${chapter.index}/audio`);
+              if (m4bRes.ok) {
+                blobToCache = await m4bRes.blob();
+              }
+            } catch {
+              // Keep immediate local fallback blob if fetch fails
+            }
+            await saveOfflineChapter(book.id, chapter.index, blobToCache, totalSec);
+            await refreshOfflineIndex();
+          })();
 
           const remainingMs = Math.max(0, (nextPlayTime - ctx.currentTime) * 1000);
           await new Promise((resolve) => window.setTimeout(resolve, Math.min(remainingMs, 120000)));
@@ -712,7 +744,7 @@ export default function App() {
           stopLiveStream();
           setIsPlaying(false);
           setIsBuffering(false);
-          showToast(`Finished streaming "${chapter.title}" — saved for offline playback.`);
+          showToast(`Finished streaming "${chapter.title}" — saved as M4B for offline playback.`);
         }
       } catch (err) {
         if (!abort.signal.aborted) {
@@ -723,7 +755,7 @@ export default function App() {
         }
       }
     },
-    [isOnline, muted, playbackPitch, playbackSpeed, refreshOfflineIndex, showToast, stopAllPlayback, stopLiveStream, volume],
+    [isOnline, muted, playbackPitch, playbackSpeed, refreshLibrary, refreshOfflineIndex, showToast, stopAllPlayback, stopLiveStream, volume],
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -845,6 +877,15 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not create sample book.');
+      if (data.book) {
+        const added = data.book as Book;
+        setBooks((prev) => {
+          const next = [added, ...prev.filter((b) => b.id !== added.id)];
+          void cacheBooksMetadata(next);
+          return next;
+        });
+      }
+      void refreshLibrary();
       showToast(`Added "${data.book.title}" to your library.`);
       setSelectedBookId(data.book.id);
     } catch (err) {
@@ -935,6 +976,21 @@ export default function App() {
     try {
       const res = await apiFetch(`/api/books/${book.id}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Could not delete book.');
+      setBooks((prev) => {
+        const next = prev.filter((b) => b.id !== book.id);
+        void cacheBooksMetadata(next);
+        return next;
+      });
+      setQueue((prev) => ({
+        ...prev,
+        jobs: prev.jobs.filter((j) => j.bookId !== book.id),
+      }));
+      setBatchSelectedIds((prev) => {
+        if (!prev.has(book.id)) return prev;
+        const next = new Set(prev);
+        next.delete(book.id);
+        return next;
+      });
       await removeOfflineBook(book.id);
       await refreshOfflineIndex();
       if (playerBookId === book.id) {
@@ -943,6 +999,7 @@ export default function App() {
         setPlayerChapterIndex(null);
       }
       setSelectedBookId(null);
+      void refreshLibrary();
       showToast(`Deleted "${book.title}".`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
@@ -1620,12 +1677,19 @@ export default function App() {
         onClose={() => setUploadOpen(false)}
         voices={voices}
         styles={styles}
-        onUploaded={(count, autoConvert, errors) => {
-          if (count > 0) {
+        onUploaded={(created, autoConvert, errors) => {
+          if (created.length > 0) {
+            setBooks((prev) => {
+              const createdIds = new Set(created.map((b) => b.id));
+              const next = [...created, ...prev.filter((b) => !createdIds.has(b.id))];
+              void cacheBooksMetadata(next);
+              return next;
+            });
+            void refreshLibrary();
             showToast(
               autoConvert
-                ? `Added ${count} book${count === 1 ? '' : 's'} and queued chapters for conversion.`
-                : `Added ${count} book${count === 1 ? '' : 's'} to your library.`,
+                ? `Added ${created.length} book${created.length === 1 ? '' : 's'} and queued chapters for conversion.`
+                : `Added ${created.length} book${created.length === 1 ? '' : 's'} to your library.`,
             );
             if (autoConvert) setActiveTab('queue');
           }

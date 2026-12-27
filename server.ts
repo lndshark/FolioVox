@@ -4,12 +4,18 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
-import JSZip from 'jszip';
 import {
   buildSampleEpubBuffer,
   parseEpubBuffer,
   parsePlainTextBuffer,
 } from './server/epub.ts';
+import {
+  convertAudioFileToM4b,
+  encodePcmToM4b,
+  findBookCoverPath,
+  getAudioMimeType,
+  mergeChaptersToM4b,
+} from './server/audio.ts';
 import {
   STYLE_PRESETS,
   computeWavDurationSeconds,
@@ -20,7 +26,6 @@ import {
   streamTextToPcm,
   stripWavHeaderIfPresent,
   synthesizeTextToWavBuffer,
-  wrapPcmInWav,
 } from './server/tts.ts';
 import {
   authenticateCredentials,
@@ -231,16 +236,35 @@ async function convertChapterToDisk(opts: {
   }
 
   const combinedPcm = Buffer.concat(pcmParts);
-  const fullWav = wrapPcmInWav(combinedPcm);
-  const fileName = `chapter-${String(opts.chapterIndex + 1).padStart(3, '0')}.wav`;
+  const fileName = `chapter-${String(opts.chapterIndex + 1).padStart(3, '0')}.m4b`;
   const outputPath = safeResolve(bookAudioDir, fileName);
   if (!outputPath) throw new Error('Invalid output file path');
 
-  fs.writeFileSync(outputPath, fullWav);
+  const coverPath = findBookCoverPath(paths.coversDir, opts.book.id);
+  const { bytes } = await encodePcmToM4b({
+    pcmBuffer: combinedPcm,
+    outputPath,
+    title: chapter.title,
+    artist: opts.book.author,
+    album: opts.book.title,
+    trackNumber: opts.chapterIndex + 1,
+    totalTracks: opts.book.chapters.length,
+    coverPath,
+  });
+
+  // Clean up any legacy WAV file for the same chapter index
+  const legacyWavPath = safeResolve(bookAudioDir, `chapter-${String(opts.chapterIndex + 1).padStart(3, '0')}.wav`);
+  if (legacyWavPath && fs.existsSync(legacyWavPath)) {
+    try {
+      fs.unlinkSync(legacyWavPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
 
   return {
     fileName,
-    bytes: fullWav.length,
+    bytes,
     durationSeconds: computeWavDurationSeconds(combinedPcm.length),
   };
 }
@@ -553,6 +577,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
     res.write(`event: state\ndata: ${JSON.stringify(getSnapshot())}\n\n`);
@@ -1229,16 +1254,33 @@ async function startServer() {
 
       if (!abortController.signal.aborted && collectedPcm.length > 0) {
         const fullPcm = Buffer.concat(collectedPcm);
-        const fullWav = wrapPcmInWav(fullPcm);
         const bookAudioDir = ensureBookAudioDir(book.id);
         if (bookAudioDir) {
-          const fileName = `chapter-${String(chapterIndex + 1).padStart(3, '0')}.wav`;
+          const fileName = `chapter-${String(chapterIndex + 1).padStart(3, '0')}.m4b`;
           const outputPath = safeResolve(bookAudioDir, fileName);
           if (outputPath) {
-            fs.writeFileSync(outputPath, fullWav);
+            const coverPath = findBookCoverPath(paths.coversDir, book.id);
+            const { bytes } = await encodePcmToM4b({
+              pcmBuffer: fullPcm,
+              outputPath,
+              title: chapter.title,
+              artist: book.author,
+              album: book.title,
+              trackNumber: chapterIndex + 1,
+              totalTracks: book.chapters.length,
+              coverPath,
+            });
+            const legacyWavPath = safeResolve(bookAudioDir, `chapter-${String(chapterIndex + 1).padStart(3, '0')}.wav`);
+            if (legacyWavPath && fs.existsSync(legacyWavPath)) {
+              try {
+                fs.unlinkSync(legacyWavPath);
+              } catch {
+                // Ignore cleanup errors
+              }
+            }
             chapter.status = 'ready';
             chapter.audioFile = fileName;
-            chapter.audioBytes = fullWav.length;
+            chapter.audioBytes = bytes;
             chapter.durationSeconds = computeWavDurationSeconds(fullPcm.length);
             chapter.voice = selectedVoice;
             chapter.style = safeStyle;
@@ -1268,7 +1310,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/books/:id/chapters/:chapterIndex/audio', requireAuth, (req: Request, res: Response) => {
+  app.get('/api/books/:id/chapters/:chapterIndex/audio', requireAuth, async (req: Request, res: Response) => {
     const id = req.params.id;
     const chapterIndex = Number(req.params.chapterIndex);
     if (!isSafeId(id) || !Number.isInteger(chapterIndex) || chapterIndex < 0) {
@@ -1280,10 +1322,54 @@ async function startServer() {
       return res.status(404).json({ error: 'Audio not generated for this chapter yet.' });
     }
 
-    const filePath = safeResolve(paths.audioDir, id, chapter.audioFile);
+    let filePath = safeResolve(paths.audioDir, id, chapter.audioFile);
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'Audio file missing on disk.' });
     }
+
+    const isDownload = req.query.download === '1';
+    let currentFileName = chapter.audioFile;
+    if (isDownload && path.extname(currentFileName).toLowerCase() === '.wav') {
+      const m4bName = `chapter-${String(chapterIndex + 1).padStart(3, '0')}.m4b`;
+      const m4bPath = safeResolve(paths.audioDir, id, m4bName);
+      if (m4bPath) {
+        try {
+          const coverPath = findBookCoverPath(paths.coversDir, book.id);
+          const { bytes } = await convertAudioFileToM4b({
+            inputPath: filePath,
+            outputPath: m4bPath,
+            title: chapter.title,
+            artist: book.author,
+            album: book.title,
+            trackNumber: chapterIndex + 1,
+            totalTracks: book.chapters.length,
+            coverPath,
+          });
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // Ignore cleanup errors
+          }
+          chapter.audioFile = m4bName;
+          chapter.audioBytes = bytes;
+          chapter.updatedAt = new Date().toISOString();
+          currentFileName = m4bName;
+          filePath = m4bPath;
+          persistState();
+          broadcastSnapshot();
+        } catch (err) {
+          return res.status(500).json({
+            error: err instanceof Error ? err.message : 'Failed to convert chapter to M4B.',
+          });
+        }
+      }
+    }
+
+    const mimeType = getAudioMimeType(currentFileName);
+    const downloadSlug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
+    const downloadExt = path.extname(currentFileName).toLowerCase() || '.m4b';
+    const disposition = isDownload ? 'attachment' : 'inline';
+    const dispositionHeader = `${disposition}; filename="${downloadSlug}-ch${chapterIndex + 1}${downloadExt}"`;
 
     const stat = fs.statSync(filePath);
     const fileSize = stat.size;
@@ -1300,14 +1386,16 @@ async function startServer() {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
         'Content-Length': end - start + 1,
-        'Content-Type': 'audio/wav',
+        'Content-Type': mimeType,
+        'Content-Disposition': dispositionHeader,
       });
       fs.createReadStream(filePath, { start, end }).pipe(res);
     } else {
       res.writeHead(200, {
         'Content-Length': fileSize,
         'Accept-Ranges': 'bytes',
-        'Content-Type': 'audio/wav',
+        'Content-Type': mimeType,
+        'Content-Disposition': dispositionHeader,
         'Cache-Control': 'private, max-age=3600',
       });
       fs.createReadStream(filePath).pipe(res);
@@ -1320,54 +1408,61 @@ async function startServer() {
     const book = findBook(id);
     if (!book) return res.status(404).json({ error: 'Book not found.' });
 
-    const readyChapters = book.chapters.filter((ch) => ch.audioFile);
+    const readyChapters = book.chapters
+      .filter((ch) => ch.audioFile)
+      .sort((a, b) => a.index - b.index);
     if (readyChapters.length === 0) {
       return res.status(400).json({ error: 'No generated chapters available to export yet.' });
     }
 
-    const zip = new JSZip();
-    const playlistLines = ['#EXTM3U'];
-    const manifestChapters: Array<{ index: number; title: string; file: string; durationSeconds: number }> = [];
-
+    const chapterInputs: Array<{ filePath: string; title: string; fallbackSeconds?: number }> = [];
     for (const ch of readyChapters) {
       if (!ch.audioFile) continue;
       const filePath = safeResolve(paths.audioDir, id, ch.audioFile);
       if (!filePath || !fs.existsSync(filePath)) continue;
-      const safeTitle = ch.title.replace(/[^a-zA-Z0-9 _-]+/g, '').trim().slice(0, 48) || `chapter-${ch.index + 1}`;
-      const zipName = `${String(ch.index + 1).padStart(2, '0')} - ${safeTitle}.wav`;
-      zip.file(zipName, fs.readFileSync(filePath));
-      playlistLines.push(`#EXTINF:${Math.round(ch.durationSeconds || ch.estimatedSeconds)},${ch.title}`);
-      playlistLines.push(zipName);
-      manifestChapters.push({
-        index: ch.index,
+      chapterInputs.push({
+        filePath,
         title: ch.title,
-        file: zipName,
-        durationSeconds: ch.durationSeconds || ch.estimatedSeconds,
+        fallbackSeconds: ch.durationSeconds || ch.estimatedSeconds,
       });
     }
 
-    zip.file('playlist.m3u', playlistLines.join('\n') + '\n');
-    zip.file(
-      'chapters.json',
-      JSON.stringify(
-        {
-          title: book.title,
-          author: book.author,
-          voice: book.voice,
-          style: book.style,
-          chapters: manifestChapters,
-        },
-        null,
-        2,
-      ),
-    );
+    if (chapterInputs.length === 0) {
+      return res.status(404).json({ error: 'Generated chapter audio files are missing on disk.' });
+    }
 
-    const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
-    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${slug}-audiobook.zip"`);
-    res.setHeader('Content-Length', String(buffer.length));
-    res.send(buffer);
+    let cleanupMerged: (() => void) | null = null;
+    try {
+      const coverPath = findBookCoverPath(paths.coversDir, book.id);
+      const { outputPath, cleanup } = await mergeChaptersToM4b({
+        chapters: chapterInputs,
+        title: book.title,
+        author: book.author,
+        coverPath,
+      });
+      cleanupMerged = cleanup;
+
+      const stat = fs.statSync(outputPath);
+      const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
+      res.setHeader('Content-Type', 'audio/mp4');
+      res.setHeader('Content-Disposition', `attachment; filename="${slug}.m4b"`);
+      res.setHeader('Content-Length', String(stat.size));
+
+      const stream = fs.createReadStream(outputPath);
+      stream.on('close', () => cleanup());
+      stream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      res.on('close', () => cleanup());
+      stream.pipe(res);
+    } catch (err) {
+      cleanupMerged?.();
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to export M4B audiobook.',
+      });
+    }
   });
 
   // ---------- Admin Settings & DATA_DIR Management ----------
