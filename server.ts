@@ -5,7 +5,6 @@ import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
 import JSZip from 'jszip';
-import { createServer as createViteServer } from 'vite';
 import {
   buildSampleEpubBuffer,
   parseEpubBuffer,
@@ -1545,6 +1544,7 @@ export function injectQuery(url, queryToInject) {
 export class ErrorOverlay extends HTMLElement {}
 `);
     });
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -1557,6 +1557,9 @@ export class ErrorOverlay extends HTMLElement {}
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
+    app.all('/api/*', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

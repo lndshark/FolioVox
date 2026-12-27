@@ -10,7 +10,7 @@ services:
       - PORT=3000
       - DATA_DIR=/app/data
       - CONFIG_DIR=/app/config
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
     volumes:
