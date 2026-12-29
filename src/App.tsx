@@ -233,6 +233,7 @@ export default function App() {
   const [voices, setVoices] = useState<VoiceOption[]>(DEFAULT_VOICES);
   const [styles, setStyles] = useState<StylePreset[]>(DEFAULT_STYLES);
   const [apiConfigured, setApiConfigured] = useState(true);
+  const [audiobookshelfConfigured, setAudiobookshelfConfigured] = useState(false);
   const [ttsProvider, setTtsProvider] = useState<TtsProvider>('gemini');
   const [localTtsModel, setLocalTtsModel] = useState<string>('');
   const [localTtsUrl, setLocalTtsUrl] = useState<string>('');
@@ -277,6 +278,7 @@ export default function App() {
     setBooks(snap.books || []);
     setQueue(snap.queue || { paused: false, jobs: [] });
     setApiConfigured(snap.apiConfigured ?? true);
+    setAudiobookshelfConfigured(Boolean(snap.audiobookshelfConfigured));
     setLoadingLibrary(false);
     void cacheBooksMetadata(snap.books || []);
   }, []);
@@ -1060,6 +1062,27 @@ export default function App() {
     }
   };
 
+  const handleSendToAudiobookshelf = async (book: Book) => {
+    try {
+      const res = await apiFetch(`/api/books/${book.id}/audiobookshelf`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to upload audiobook to Audiobookshelf.');
+      }
+      void refreshLibrary();
+      showToast(
+        data.scanned
+          ? `Uploaded "${book.title}" to Audiobookshelf and triggered a library scan.`
+          : `Uploaded "${book.title}" to Audiobookshelf.`,
+      );
+    } catch (err) {
+      void refreshLibrary();
+      showToast(err instanceof Error ? err.message : 'Audiobookshelf upload failed.', 'error');
+    }
+  };
+
   const handleClearOfflineCache = async () => {
     await clearAllOfflineAudio();
     await refreshOfflineIndex();
@@ -1159,7 +1182,7 @@ export default function App() {
             <span className="w-7 h-7 rounded-lg bg-[#0F766E] text-white flex items-center justify-center">
               <BookOpen className="w-4 h-4" />
             </span>
-            FolioVox
+            Bindery
           </button>
         </div>
 
@@ -1238,7 +1261,7 @@ export default function App() {
             {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
           </button>
           <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            FolioVox
+            Bindery
           </span>
         </div>
         <button
@@ -1257,7 +1280,7 @@ export default function App() {
           <div className="w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 p-4 flex flex-col justify-between shadow-xl">
             <div className="space-y-4">
               <div className="flex items-center justify-between px-2">
-                <span className="text-lg font-bold text-slate-900 dark:text-slate-100">FolioVox</span>
+                <span className="text-lg font-bold text-slate-900 dark:text-slate-100">Bindery</span>
                 <button type="button" onClick={() => setMobileNavOpen(false)} className="p-1.5 text-slate-500" aria-label="Close menu">
                   <X className="w-4 h-4" />
                 </button>
@@ -1327,6 +1350,7 @@ export default function App() {
               offlineKeys={offlineKeys}
               savingOfflineKey={savingOfflineKey}
               isOnline={isOnline}
+              audiobookshelfConfigured={audiobookshelfConfigured}
               onBack={() => setSelectedBookId(null)}
               onUpdateBookSettings={(patch) => void handleUpdateBookSettings(selectedBook.id, patch)}
               onConvertBook={(onlyPending) => void handleConvertBook(selectedBook, onlyPending)}
@@ -1335,6 +1359,7 @@ export default function App() {
               onStreamChapter={(b, c) => void streamChapterLive(b, c)}
               onToggleOfflineChapter={(b, c) => void toggleOfflineChapter(b, c)}
               onSaveBookOffline={(b) => void saveBookOffline(b)}
+              onSendToAudiobookshelf={handleSendToAudiobookshelf}
               onDeleteBook={(b) => void handleDeleteBook(b)}
             />
           ) : activeTab === 'library' ? (
@@ -1560,6 +1585,18 @@ export default function App() {
                                   <span className="text-[#0F766E] dark:text-teal-400">
                                     {offlineCount} offline
                                   </span>
+                                </>
+                              )}
+                              {book.audiobookshelfStatus === 'synced' && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-[#0F766E] dark:text-teal-400">In ABS</span>
+                                </>
+                              )}
+                              {book.audiobookshelfStatus === 'uploading' && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-amber-600 dark:text-amber-400">Sending to ABS…</span>
                                 </>
                               )}
                             </div>

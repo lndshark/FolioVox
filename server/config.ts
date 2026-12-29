@@ -48,6 +48,11 @@ export function loadSettings(): AppSettings {
     dailyRequestLimit: 0,
     rpmLimit: 0,
     pauseOnSoftLimit: true,
+    audiobookshelfEnabled: false,
+    audiobookshelfUrl: '',
+    audiobookshelfLibraryId: '',
+    audiobookshelfFolderId: '',
+    audiobookshelfScanAfterUpload: true,
     updatedAt: new Date().toISOString(),
   };
 
@@ -82,6 +87,21 @@ export function loadSettings(): AppSettings {
       dailyRequestLimit: clampInt(raw.dailyRequestLimit, 0, 100000, 0),
       rpmLimit: clampInt(raw.rpmLimit, 0, 1000, 0),
       pauseOnSoftLimit: raw.pauseOnSoftLimit !== undefined ? Boolean(raw.pauseOnSoftLimit) : true,
+      audiobookshelfEnabled: Boolean(raw.audiobookshelfEnabled),
+      audiobookshelfUrl:
+        typeof raw.audiobookshelfUrl === 'string' ? raw.audiobookshelfUrl.trim().slice(0, 300) : '',
+      audiobookshelfLibraryId:
+        typeof raw.audiobookshelfLibraryId === 'string'
+          ? raw.audiobookshelfLibraryId.trim().slice(0, 120)
+          : '',
+      audiobookshelfFolderId:
+        typeof raw.audiobookshelfFolderId === 'string'
+          ? raw.audiobookshelfFolderId.trim().slice(0, 120)
+          : '',
+      audiobookshelfScanAfterUpload:
+        raw.audiobookshelfScanAfterUpload !== undefined
+          ? Boolean(raw.audiobookshelfScanAfterUpload)
+          : true,
     };
   } catch {
     return fallback;

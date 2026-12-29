@@ -17,9 +17,12 @@ import {
   PlugZap,
   Clock,
   AlertTriangle,
+  BookUp,
 } from 'lucide-react';
 import type {
   AppSettings,
+  AudiobookshelfLibrary,
+  AudiobookshelfTestResult,
   AuthUser,
   LocalTtsTestResult,
   NarrationStyleId,
@@ -41,7 +44,7 @@ interface SettingsViewProps {
   onSettingsSaved: (settings: AppSettings) => void;
 }
 
-type SettingsTab = 'storage' | 'engine' | 'defaults' | 'users';
+type SettingsTab = 'storage' | 'engine' | 'audiobookshelf' | 'defaults' | 'users';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentUser,
@@ -60,6 +63,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [localTtsApiKeyConfigured, setLocalTtsApiKeyConfigured] = useState(false);
   const [geminiApiConfigured, setGeminiApiConfigured] = useState(false);
+  const [absApiKeyConfigured, setAbsApiKeyConfigured] = useState(false);
   const [migrateData, setMigrateData] = useState(true);
 
   // Local TTS test state
@@ -68,6 +72,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [discoveredVoices, setDiscoveredVoices] = useState<string[]>([]);
   const [resettingUsage, setResettingUsage] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  // Audiobookshelf test & library discovery state
+  const [testingAbs, setTestingAbs] = useState(false);
+  const [absTestResult, setAbsTestResult] = useState<AudiobookshelfTestResult | null>(null);
+  const [absLibraries, setAbsLibraries] = useState<AudiobookshelfLibrary[]>([]);
 
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [envAdminEnabled, setEnvAdminEnabled] = useState(false);
@@ -114,6 +123,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setUsage((sData.usage as UsageSnapshot) || null);
         setGeminiApiConfigured(Boolean(sData.apiConfigured));
         setLocalTtsApiKeyConfigured(Boolean(sData.localTtsApiKeyConfigured));
+        setAbsApiKeyConfigured(Boolean(sData.audiobookshelfApiKeyConfigured));
       }
       if (uRes.ok) {
         const uData = await uRes.json();
@@ -172,6 +182,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           dailyRequestLimit: settings.dailyRequestLimit,
           rpmLimit: settings.rpmLimit,
           pauseOnSoftLimit: settings.pauseOnSoftLimit,
+          audiobookshelfEnabled: settings.audiobookshelfEnabled,
+          audiobookshelfUrl: settings.audiobookshelfUrl,
+          audiobookshelfLibraryId: settings.audiobookshelfLibraryId,
+          audiobookshelfFolderId: settings.audiobookshelfFolderId,
+          audiobookshelfScanAfterUpload: settings.audiobookshelfScanAfterUpload,
         }),
       });
       const data = await res.json();
@@ -187,12 +202,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (typeof data.localTtsApiKeyConfigured === 'boolean') {
         setLocalTtsApiKeyConfigured(data.localTtsApiKeyConfigured);
       }
+      if (typeof data.audiobookshelfApiKeyConfigured === 'boolean') {
+        setAbsApiKeyConfigured(data.audiobookshelfApiKeyConfigured);
+      }
       onSettingsSaved(data.settings as AppSettings);
       onNotify('Settings saved.');
     } catch {
       onNotify('Network error while saving settings.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestAudiobookshelf = async () => {
+    if (!settings) return;
+    setTestingAbs(true);
+    setAbsTestResult(null);
+    try {
+      const res = await apiFetch('/api/settings/test-audiobookshelf', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: settings.audiobookshelfUrl }),
+      });
+      const data = (await res.json()) as AudiobookshelfTestResult;
+      setAbsTestResult(data);
+      if (data.ok && data.libraries && data.libraries.length > 0) {
+        setAbsLibraries(data.libraries);
+        const existingLib = data.libraries.find((l) => l.id === settings.audiobookshelfLibraryId);
+        const targetLib = existingLib || data.libraries[0];
+        const existingFolder = targetLib.folders.find((f) => f.id === settings.audiobookshelfFolderId);
+        const targetFolderId = existingFolder?.id || targetLib.folders[0]?.id || '';
+        setSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                audiobookshelfUrl: data.endpoint || prev.audiobookshelfUrl,
+                audiobookshelfLibraryId: targetLib.id,
+                audiobookshelfFolderId: targetFolderId,
+              }
+            : prev,
+        );
+      }
+      onNotify(data.message, data.ok ? 'info' : 'error');
+    } catch {
+      setAbsTestResult({ ok: false, message: 'Network error while testing Audiobookshelf server.' });
+      onNotify('Network error while testing Audiobookshelf server.', 'error');
+    } finally {
+      setTestingAbs(false);
     }
   };
 
@@ -374,6 +430,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             [
               ['storage', 'Storage & Paths', FolderOpen],
               ['engine', 'Engine & Usage', Activity],
+              ['audiobookshelf', 'Audiobookshelf', BookUp],
               ['defaults', 'Narration Defaults', SlidersHorizontal],
               ['users', 'Users', Users],
             ] as const
@@ -650,7 +707,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </button>
                       </div>
                       <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                        VoiceStudio: <code className="font-mono text-[11px]">http://localhost:3900</code> (or <code className="font-mono text-[11px]">http://host.docker.internal:3900</code> from Docker). Kokoro: <code className="font-mono text-[11px]">http://kokoro:8880</code>. Optional auth token is read from <code className="font-mono text-[11px]">LOCAL_TTS_API_KEY</code> ({localTtsApiKeyConfigured ? 'configured' : 'not set'}).
+                        VoiceStudio on another LAN PC: <code className="font-mono text-[11px]">http://192.168.x.x:3900</code> (enable Sharing &amp; Remote Access or <code className="font-mono text-[11px]">--host 0.0.0.0</code> on VoiceStudio). Auth is read from <code className="font-mono text-[11px]">LOCAL_TTS_API_KEY</code> or <code className="font-mono text-[11px]">LOCAL_TTS_PIN</code> in your server environment ({localTtsApiKeyConfigured ? 'configured' : 'not set'}).
                       </p>
                     </div>
 
@@ -739,7 +796,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       Usage &amp; rate limits
                     </h2>
                     <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                      Tracked locally by FolioVox. Official Gemini API account quotas and billing limits are managed in Google AI Studio.
+                      Tracked locally by Bindery. Official Gemini API account quotas and billing limits are managed in Google AI Studio.
                     </p>
                   </div>
                   <button
@@ -930,6 +987,222 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </section>
             );
           })()}
+        </form>
+      ) : tab === 'audiobookshelf' ? (
+        <form onSubmit={handleSaveSettings} className="space-y-6">
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Audiobookshelf integration
+              </h2>
+              <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                Automatically merge finished chapters into a chapterized <code className="font-mono text-xs">.m4b</code> audiobook with embedded cover art and upload it directly to your Audiobookshelf library.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-3 cursor-pointer select-none">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={settings.audiobookshelfEnabled}
+                onClick={() =>
+                  setSettings({ ...settings, audiobookshelfEnabled: !settings.audiobookshelfEnabled })
+                }
+                className={`mt-0.5 w-5 h-5 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                  settings.audiobookshelfEnabled
+                    ? 'bg-[#0F766E] border-[#0F766E] text-white'
+                    : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
+                }`}
+              >
+                {settings.audiobookshelfEnabled && <Check className="w-3.5 h-3.5" />}
+              </button>
+              <div>
+                <span className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                  Automatically load completed M4B audiobooks into Audiobookshelf
+                </span>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Triggers as soon as all chapters of a book finish converting. You can also send or re-send any book manually from its detail page.
+                </p>
+              </div>
+            </label>
+
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-4">
+              <div>
+                <label
+                  htmlFor="abs-url"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                >
+                  Audiobookshelf server URL
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="abs-url"
+                    type="url"
+                    placeholder="http://192.168.1.50:13378"
+                    value={settings.audiobookshelfUrl}
+                    onChange={(e) => setSettings({ ...settings, audiobookshelfUrl: e.target.value })}
+                    className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleTestAudiobookshelf()}
+                    disabled={testingAbs || !settings.audiobookshelfUrl.trim()}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {testingAbs ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <PlugZap className="w-3.5 h-3.5" />}
+                    Test &amp; load libraries
+                  </button>
+                </div>
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  API authentication is read from <code className="font-mono text-[11px]">AUDIOBOOKSHELF_API_KEY</code> in Bindery&apos;s server environment (
+                  <span
+                    className={
+                      absApiKeyConfigured
+                        ? 'font-medium text-emerald-700 dark:text-emerald-400'
+                        : 'font-medium text-amber-700 dark:text-amber-400'
+                    }
+                  >
+                    {absApiKeyConfigured ? 'configured' : 'not set'}
+                  </span>
+                  ). Generate an API key in Audiobookshelf under Settings → Users → API Keys (ensure the user has upload permission).
+                </p>
+              </div>
+
+              {absTestResult && (
+                <div
+                  className={`rounded-lg px-3.5 py-2.5 text-xs border ${
+                    absTestResult.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {absTestResult.message}
+                </div>
+              )}
+
+              {(() => {
+                const selectedLib = absLibraries.find((l) => l.id === settings.audiobookshelfLibraryId);
+                const folders = selectedLib?.folders ?? [];
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="abs-library"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                      >
+                        Target library
+                      </label>
+                      {absLibraries.length > 0 ? (
+                        <select
+                          id="abs-library"
+                          value={settings.audiobookshelfLibraryId}
+                          onChange={(e) => {
+                            const nextLibId = e.target.value;
+                            const nextLib = absLibraries.find((l) => l.id === nextLibId);
+                            setSettings({
+                              ...settings,
+                              audiobookshelfLibraryId: nextLibId,
+                              audiobookshelfFolderId: nextLib?.folders[0]?.id || '',
+                            });
+                          }}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                        >
+                          <option value="">Select a library...</option>
+                          {absLibraries.map((lib) => (
+                            <option key={lib.id} value={lib.id}>
+                              {lib.name} ({lib.mediaType})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="abs-library"
+                          type="text"
+                          placeholder="Click Test & load libraries or enter Library ID"
+                          value={settings.audiobookshelfLibraryId}
+                          onChange={(e) =>
+                            setSettings({ ...settings, audiobookshelfLibraryId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                        />
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="abs-folder"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+                      >
+                        Target library folder
+                      </label>
+                      {folders.length > 0 ? (
+                        <select
+                          id="abs-folder"
+                          value={settings.audiobookshelfFolderId}
+                          onChange={(e) =>
+                            setSettings({ ...settings, audiobookshelfFolderId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                        >
+                          {folders.map((folder) => (
+                            <option key={folder.id} value={folder.id}>
+                              {folder.fullPath || folder.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="abs-folder"
+                          type="text"
+                          placeholder="Folder ID (auto-filled after loading libraries)"
+                          value={settings.audiobookshelfFolderId}
+                          onChange={(e) =>
+                            setSettings({ ...settings, audiobookshelfFolderId: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <label className="flex items-center gap-3 cursor-pointer select-none pt-1">
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={settings.audiobookshelfScanAfterUpload}
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      audiobookshelfScanAfterUpload: !settings.audiobookshelfScanAfterUpload,
+                    })
+                  }
+                  className={`w-5 h-5 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                    settings.audiobookshelfScanAfterUpload
+                      ? 'bg-[#0F766E] border-[#0F766E] text-white'
+                      : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
+                  }`}
+                >
+                  {settings.audiobookshelfScanAfterUpload && <Check className="w-3.5 h-3.5" />}
+                </button>
+                <span className="text-sm text-slate-700 dark:text-slate-300">
+                  Trigger an Audiobookshelf library scan right after uploading
+                </span>
+              </label>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#0F766E] px-4 py-2 text-sm font-medium text-white hover:bg-[#0D655E] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Save Audiobookshelf settings
+              </button>
+            </div>
+          </section>
         </form>
       ) : tab === 'defaults' ? (
         <form onSubmit={handleSaveSettings} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-6">

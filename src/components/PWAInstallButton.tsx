@@ -43,7 +43,7 @@ export const PWAInstallButton: React.FC = () => {
             <div className="w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-xl">
               <div className="flex items-start justify-between gap-4">
                 <h3 id="ios-install-title" className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Install FolioVox on iPhone or iPad
+                  Install Bindery on iPhone or iPad
                 </h3>
                 <button
                   type="button"
@@ -59,7 +59,7 @@ export const PWAInstallButton: React.FC = () => {
                 <br />
                 2. Scroll down and select <strong>Add to Home Screen</strong>.
                 <br />
-                3. Launch FolioVox offline from your home screen.
+                3. Launch Bindery offline from your home screen.
               </p>
               <button
                 type="button"

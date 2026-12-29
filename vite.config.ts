@@ -15,8 +15,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
           id: '/',
-          name: 'FolioVox Audiobook Studio',
-          short_name: 'FolioVox',
+          name: 'Bindery Audiobook Studio',
+          short_name: 'Bindery',
           description: 'Self-hosted EPUB to audiobook converter with on-the-fly streaming playback and offline caching.',
           theme_color: '#0F766E',
           background_color: '#F7F8FA',

@@ -49,7 +49,33 @@ export interface AppSettings {
   dailyRequestLimit: number;
   rpmLimit: number;
   pauseOnSoftLimit: boolean;
+  audiobookshelfEnabled: boolean;
+  audiobookshelfUrl: string;
+  audiobookshelfLibraryId: string;
+  audiobookshelfFolderId: string;
+  audiobookshelfScanAfterUpload: boolean;
   updatedAt: string;
+}
+
+export interface AudiobookshelfFolder {
+  id: string;
+  name: string;
+  fullPath: string;
+}
+
+export interface AudiobookshelfLibrary {
+  id: string;
+  name: string;
+  mediaType: string;
+  folders: AudiobookshelfFolder[];
+}
+
+export interface AudiobookshelfTestResult {
+  ok: boolean;
+  message: string;
+  endpoint?: string;
+  latencyMs?: number;
+  libraries?: AudiobookshelfLibrary[];
 }
 
 export interface UsageDayRecord {
@@ -182,6 +208,9 @@ export interface Book {
   chapters: Chapter[];
   totalWords: number;
   totalEstimatedSeconds: number;
+  audiobookshelfStatus?: 'idle' | 'uploading' | 'synced' | 'error';
+  audiobookshelfSyncedAt?: string;
+  audiobookshelfError?: string;
 }
 
 export type JobStatus = 'queued' | 'running' | 'paused' | 'completed' | 'error' | 'cancelled';
@@ -214,4 +243,5 @@ export interface LibrarySnapshot {
   books: Book[];
   queue: QueueState;
   apiConfigured: boolean;
+  audiobookshelfConfigured?: boolean;
 }

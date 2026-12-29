@@ -475,13 +475,41 @@ export async function buildLocalVoiceCatalog(
 }
 
 export function hasLocalTtsApiKey(): boolean {
-  return Boolean(process.env.LOCAL_TTS_API_KEY && process.env.LOCAL_TTS_API_KEY.trim().length > 0);
+  return Boolean(
+    (process.env.LOCAL_TTS_API_KEY && process.env.LOCAL_TTS_API_KEY.trim().length > 0) ||
+      (process.env.LOCAL_TTS_PIN && process.env.LOCAL_TTS_PIN.trim().length > 0),
+  );
 }
 
 function getLocalAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
   const key = process.env.LOCAL_TTS_API_KEY?.trim();
-  if (!key) return {};
-  return { Authorization: `Bearer ${key}` };
+  const pin = process.env.LOCAL_TTS_PIN?.trim();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+    if (!pin && /^\d{4,8}$/.test(key)) {
+      headers['X-VoiceStudio-Pin'] = key;
+      headers['X-OmniVoice-Pin'] = key;
+    }
+  }
+  if (pin) {
+    headers['X-VoiceStudio-Pin'] = pin;
+    headers['X-OmniVoice-Pin'] = pin;
+  }
+  return headers;
+}
+
+function extractNetworkErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  const e = err as { code?: unknown; name?: unknown; cause?: unknown };
+  if (typeof e.code === 'string' && e.code) return e.code;
+  if (e.cause && typeof e.cause === 'object') {
+    const c = e.cause as { code?: unknown; name?: unknown };
+    if (typeof c.code === 'string' && c.code) return c.code;
+    if (typeof c.name === 'string' && c.name) return c.name;
+  }
+  if (typeof e.name === 'string' && e.name) return e.name;
+  return '';
 }
 
 function isBlockedMetadataHost(hostname: string): boolean {
@@ -907,85 +935,106 @@ export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTe
     }),
   ]);
 
-  if (profilesProbe.status === 'fulfilled' && profilesProbe.value.ok) {
-    try {
-      const pData = await profilesProbe.value.json();
-      if (Array.isArray(pData)) {
-        serverKind = 'voicestudio';
-        profileCount = pData.length;
-      }
-    } catch {
-      // Ignore non-JSON response
-    }
-  }
+  let authStatus: number | null = null;
+  let lastErrorCode = '';
 
-  if (voicesProbe.status === 'fulfilled' && voicesProbe.value.ok) {
-    const ct = voicesProbe.value.headers.get('content-type') || '';
-    if (ct.includes('json')) {
+  const noteProbeStatus = (status: number) => {
+    if ((status === 401 || status === 403) && authStatus === null) {
+      authStatus = status;
+    }
+  };
+
+  if (profilesProbe.status === 'fulfilled') {
+    if (profilesProbe.value.ok) {
       try {
-        const obj = (await voicesProbe.value.json()) as {
-          voices?: unknown;
-          data?: unknown;
-          engines?: unknown;
-        };
-        const parsedEngines = parseEngines(obj?.engines);
-        if (parsedEngines) {
-          engines = parsedEngines;
+        const pData = await profilesProbe.value.json();
+        if (Array.isArray(pData)) {
           serverKind = 'voicestudio';
-        }
-        const list = Array.isArray(obj.voices)
-          ? obj.voices
-          : Array.isArray(obj.data)
-            ? obj.data
-            : null;
-        if (list) {
-          let countedProfiles = 0;
-          for (const item of list) {
-            if (typeof item === 'string' && item.trim()) {
-              voices.push(item.trim());
-            } else if (item && typeof item === 'object') {
-              const rec = item as Record<string, unknown>;
-              if (typeof rec.voice_id === 'string' && rec.voice_id.trim()) {
-                serverKind = 'voicestudio';
-                voices.push(rec.voice_id.trim());
-                if (rec.type === 'profile') countedProfiles++;
-              } else if (typeof rec.id === 'string' && rec.id.trim()) {
-                voices.push(rec.id.trim());
-              } else if (typeof rec.name === 'string' && rec.name.trim()) {
-                voices.push(rec.name.trim());
-              }
-            }
-          }
-          if (countedProfiles > profileCount) profileCount = countedProfiles;
+          profileCount = pData.length;
         }
       } catch {
-        // Ignore invalid JSON
+        // Ignore non-JSON response
       }
+    } else {
+      noteProbeStatus(profilesProbe.value.status);
     }
-    const latencyMs = Date.now() - startedAt;
-    const uniqueVoices = Array.from(new Set(voices)).slice(0, 120);
-    if (serverKind === 'voicestudio') {
+  } else {
+    lastErrorCode = lastErrorCode || extractNetworkErrorCode(profilesProbe.reason);
+  }
+
+  if (voicesProbe.status === 'fulfilled') {
+    if (!voicesProbe.value.ok) {
+      noteProbeStatus(voicesProbe.value.status);
+    } else {
+      const ct = voicesProbe.value.headers.get('content-type') || '';
+      if (ct.includes('json')) {
+        try {
+          const obj = (await voicesProbe.value.json()) as {
+            voices?: unknown;
+            data?: unknown;
+            engines?: unknown;
+          };
+          const parsedEngines = parseEngines(obj?.engines);
+          if (parsedEngines) {
+            engines = parsedEngines;
+            serverKind = 'voicestudio';
+          }
+          const list = Array.isArray(obj.voices)
+            ? obj.voices
+            : Array.isArray(obj.data)
+              ? obj.data
+              : null;
+          if (list) {
+            let countedProfiles = 0;
+            for (const item of list) {
+              if (typeof item === 'string' && item.trim()) {
+                voices.push(item.trim());
+              } else if (item && typeof item === 'object') {
+                const rec = item as Record<string, unknown>;
+                if (typeof rec.voice_id === 'string' && rec.voice_id.trim()) {
+                  serverKind = 'voicestudio';
+                  voices.push(rec.voice_id.trim());
+                  if (rec.type === 'profile') countedProfiles++;
+                } else if (typeof rec.id === 'string' && rec.id.trim()) {
+                  voices.push(rec.id.trim());
+                } else if (typeof rec.name === 'string' && rec.name.trim()) {
+                  voices.push(rec.name.trim());
+                }
+              }
+            }
+            if (countedProfiles > profileCount) profileCount = countedProfiles;
+          }
+        } catch {
+          // Ignore invalid JSON
+        }
+      }
+      const latencyMs = Date.now() - startedAt;
+      const uniqueVoices = Array.from(new Set(voices)).slice(0, 120);
+      if (serverKind === 'voicestudio') {
+        return {
+          ok: true,
+          endpoint: checked.baseUrl,
+          latencyMs,
+          voices: uniqueVoices.length > 0 ? uniqueVoices : undefined,
+          serverKind: 'voicestudio',
+          engines,
+          message: `Connected to VoiceStudio (${latencyMs} ms) — ${profileCount} saved profile${profileCount === 1 ? '' : 's'}, ${uniqueVoices.length} total voice${uniqueVoices.length === 1 ? '' : 's'}.`,
+        };
+      }
       return {
         ok: true,
         endpoint: checked.baseUrl,
         latencyMs,
         voices: uniqueVoices.length > 0 ? uniqueVoices : undefined,
-        serverKind: 'voicestudio',
-        engines,
-        message: `Connected to VoiceStudio (${latencyMs} ms) — ${profileCount} saved profile${profileCount === 1 ? '' : 's'}, ${uniqueVoices.length} total voice${uniqueVoices.length === 1 ? '' : 's'}.`,
+        serverKind: uniqueVoices.some((v) => /^[abefhijpz][fm]_/.test(v)) ? 'kokoro' : 'generic',
+        message:
+          uniqueVoices.length > 0
+            ? `Connected (${latencyMs} ms) — found ${uniqueVoices.length} voice${uniqueVoices.length === 1 ? '' : 's'}.`
+            : `Connected to local TTS server (${latencyMs} ms).`,
       };
     }
-    return {
-      ok: true,
-      endpoint: checked.baseUrl,
-      latencyMs,
-      voices: uniqueVoices.length > 0 ? uniqueVoices : undefined,
-      serverKind: uniqueVoices.some((v) => /^[abefhijpz][fm]_/.test(v)) ? 'kokoro' : 'generic',
-      message:
-        uniqueVoices.length > 0
-          ? `Connected (${latencyMs} ms) — found ${uniqueVoices.length} voice${uniqueVoices.length === 1 ? '' : 's'}.`
-          : `Connected to local TTS server (${latencyMs} ms).`,
-    };
+  } else {
+    lastErrorCode = lastErrorCode || extractNetworkErrorCode(voicesProbe.reason);
   }
 
   if (serverKind === 'voicestudio') {
@@ -996,6 +1045,26 @@ export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTe
       latencyMs,
       serverKind: 'voicestudio',
       message: `Connected to VoiceStudio (${latencyMs} ms) — ${profileCount} saved profile${profileCount === 1 ? '' : 's'}.`,
+    };
+  }
+
+  if (authStatus === 401) {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs: Date.now() - startedAt,
+      serverKind: 'voicestudio',
+      message: `Reached ${checked.baseUrl}, but the server returned HTTP 401 (Unauthorized). For VoiceStudio over LAN, set LOCAL_TTS_PIN (6-digit Share PIN) or LOCAL_TTS_API_KEY (matching OMNIVOICE_API_KEY) in Bindery's .env and restart.`,
+    };
+  }
+
+  if (authStatus === 403) {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs: Date.now() - startedAt,
+      serverKind: 'voicestudio',
+      message: `Reached ${checked.baseUrl}, but the server returned HTTP 403 (Forbidden). Enable Sharing & Remote Access in VoiceStudio or start it with OMNIVOICE_SERVER_MODE=1 and OMNIVOICE_API_KEY.`,
     };
   }
 
@@ -1017,15 +1086,51 @@ export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTe
           message: `Connected to local TTS server (${latencyMs} ms).`,
         };
       }
-    } catch {
-      // Try next probe endpoint
+      noteProbeStatus(res.status);
+    } catch (err) {
+      lastErrorCode = lastErrorCode || extractNetworkErrorCode(err);
     }
+  }
+
+  if (authStatus === 401) {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs: Date.now() - startedAt,
+      message: `Reached ${checked.baseUrl}, but it returned HTTP 401 (Unauthorized). Set LOCAL_TTS_API_KEY or LOCAL_TTS_PIN in Bindery's .env and restart.`,
+    };
+  }
+
+  const latencyMs = Date.now() - startedAt;
+  if (lastErrorCode === 'ECONNREFUSED') {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs,
+      message: `Connection refused at ${checked.baseUrl}. VoiceStudio listens on 127.0.0.1 only by default — enable Sharing & Remote Access in VoiceStudio (or start with --host 0.0.0.0 --port 3900) and allow TCP port 3900 through that machine's firewall.`,
+    };
+  }
+  if (lastErrorCode === 'ENOTFOUND' || lastErrorCode === 'EAI_AGAIN') {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs,
+      message: `Could not resolve hostname in ${checked.baseUrl}. Try using the computer's LAN IP address directly (for example http://192.168.1.50:3900) instead of a .local hostname.`,
+    };
+  }
+  if (lastErrorCode === 'TimeoutError' || lastErrorCode === 'ETIMEDOUT' || lastErrorCode === 'EHOSTUNREACH') {
+    return {
+      ok: false,
+      endpoint: checked.baseUrl,
+      latencyMs,
+      message: `Timed out connecting to ${checked.baseUrl}. Check that the VoiceStudio computer's firewall allows inbound TCP port 3900, verify the IP address, and ensure Bindery is running on your local network (not a remote cloud preview).`,
+    };
   }
 
   return {
     ok: false,
     endpoint: checked.baseUrl,
-    latencyMs: Date.now() - startedAt,
-    message: `Could not reach ${checked.baseUrl}. Make sure VoiceStudio (port 3900) or your TTS server is running and reachable from FolioVox.`,
+    latencyMs,
+    message: `Could not reach ${checked.baseUrl}${lastErrorCode ? ` (${lastErrorCode})` : ''}. Make sure VoiceStudio is listening on the LAN (0.0.0.0:3900) and reachable from Bindery.`,
   };
 }

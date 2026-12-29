@@ -1,7 +1,7 @@
 services:
-  foliovox:
+  bindery:
     build: .
-    container_name: foliovox
+    container_name: bindery
     restart: unless-stopped
     ports:
       - "3000:3000"
@@ -12,8 +12,12 @@ services:
       - CONFIG_DIR=/app/config
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - LOCAL_TTS_API_KEY=${LOCAL_TTS_API_KEY:-}
+      - LOCAL_TTS_PIN=${LOCAL_TTS_PIN:-}
+      - AUDIOBOOKSHELF_API_KEY=${AUDIOBOOKSHELF_API_KEY:-}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
       - ./config:/app/config
@@ -23,7 +27,7 @@ services:
   # in Settings > Engine & Usage with URL http://kokoro:8880
   # kokoro:
   #   image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
-  #   container_name: foliovox-kokoro
+  #   container_name: bindery-kokoro
   #   restart: unless-stopped
   #   ports:
   #     - "8880:8880"

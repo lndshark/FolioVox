@@ -1,4 +1,4 @@
-# FolioVox — Self-Hosted EPUB Audiobook Studio
+# Bindery — Self-Hosted EPUB Audiobook Studio
 
 Convert EPUB (or TXT) books into natural-sounding audiobooks with on-the-fly streaming playback, batch conversion, chapter navigation, speed & pitch tuning, and offline PWA caching.
 

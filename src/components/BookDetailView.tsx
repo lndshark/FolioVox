@@ -13,6 +13,7 @@ import {
   ChevronUp,
   RotateCcw,
   Pause,
+  BookUp,
 } from 'lucide-react';
 import type { Book, Chapter, NarrationStyleId, StylePreset, VoiceId, VoiceOption } from '../types.ts';
 import { BookCover } from './BookCover.tsx';
@@ -31,6 +32,7 @@ interface BookDetailViewProps {
   offlineKeys: Set<string>;
   savingOfflineKey: string | null;
   isOnline: boolean;
+  audiobookshelfConfigured?: boolean;
   onBack: () => void;
   onUpdateBookSettings: (patch: Partial<Pick<Book, 'voice' | 'style' | 'speed' | 'pitch'>>) => void;
   onConvertBook: (onlyPending: boolean) => void;
@@ -39,6 +41,7 @@ interface BookDetailViewProps {
   onStreamChapter: (book: Book, chapter: Chapter) => void;
   onToggleOfflineChapter: (book: Book, chapter: Chapter) => void;
   onSaveBookOffline: (book: Book) => void;
+  onSendToAudiobookshelf?: (book: Book) => Promise<void>;
   onDeleteBook: (book: Book) => void;
 }
 
@@ -61,6 +64,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   offlineKeys,
   savingOfflineKey,
   isOnline,
+  audiobookshelfConfigured,
   onBack,
   onUpdateBookSettings,
   onConvertBook,
@@ -69,6 +73,7 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
   onStreamChapter,
   onToggleOfflineChapter,
   onSaveBookOffline,
+  onSendToAudiobookshelf,
   onDeleteBook,
 }) => {
   const [expandedChapter, setExpandedChapter] = useState<number | null>(null);
@@ -127,7 +132,28 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   <span className="tabular-nums">{offlineCount} saved offline</span>
                 </>
               )}
+              {book.audiobookshelfStatus === 'uploading' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-amber-600 dark:text-amber-400 font-medium">
+                    Uploading to Audiobookshelf…
+                  </span>
+                </>
+              )}
+              {book.audiobookshelfStatus === 'synced' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#0F766E] dark:text-teal-400 font-medium">
+                    In Audiobookshelf
+                  </span>
+                </>
+              )}
             </div>
+            {book.audiobookshelfStatus === 'error' && book.audiobookshelfError && (
+              <p className="mt-2 text-xs text-red-600 dark:text-red-400">
+                Audiobookshelf upload failed: {book.audiobookshelfError}
+              </p>
+            )}
             {book.description && (
               <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                 {book.description}
@@ -188,6 +214,26 @@ export const BookDetailView: React.FC<BookDetailViewProps> = ({
                   <Download className="w-4 h-4" />
                   Download M4B
                 </button>
+
+                {audiobookshelfConfigured && onSendToAudiobookshelf && (
+                  <button
+                    type="button"
+                    disabled={!isOnline || book.audiobookshelfStatus === 'uploading'}
+                    onClick={() => void onSendToAudiobookshelf(book)}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {book.audiobookshelfStatus === 'uploading' ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <BookUp className="w-4 h-4 text-[#0F766E] dark:text-teal-400" />
+                    )}
+                    {book.audiobookshelfStatus === 'uploading'
+                      ? 'Sending to ABS…'
+                      : book.audiobookshelfStatus === 'synced'
+                      ? 'Re-send to ABS'
+                      : 'Send to Audiobookshelf'}
+                  </button>
+                )}
               </>
             )}
 

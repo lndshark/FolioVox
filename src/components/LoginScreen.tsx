@@ -67,7 +67,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <span className="w-8 h-8 rounded-lg bg-[#0F766E] text-white flex items-center justify-center">
                 <BookOpen className="w-4 h-4" />
               </span>
-              FolioVox
+              Bindery
             </div>
 
             <div>

@@ -17,6 +17,14 @@ import {
   mergeChaptersToM4b,
 } from './server/audio.ts';
 import {
+  hasAudiobookshelfApiKey,
+  isAudiobookshelfReady,
+  isSafeAbsId,
+  testAudiobookshelfConnection,
+  uploadM4bToAudiobookshelf,
+  validateAudiobookshelfUrl,
+} from './server/audiobookshelf.ts';
+import {
   buildLocalVoiceCatalog,
   createVoiceStudioProfile,
   deleteVoiceStudioProfile,
@@ -157,6 +165,10 @@ function reloadDataStore(): void {
     }
   }
   for (const book of books) {
+    if (book.audiobookshelfStatus === 'uploading') {
+      book.audiobookshelfStatus = 'idle';
+      dirtyRestart = true;
+    }
     for (const ch of book.chapters) {
       if (ch.status === 'generating') {
         ch.status = ch.audioFile ? 'ready' : 'pending';
@@ -201,6 +213,7 @@ function getSnapshot(): LibrarySnapshot {
     books,
     queue: queueState,
     apiConfigured: isTtsConfigured(),
+    audiobookshelfConfigured: isAudiobookshelfReady(settings),
   };
 }
 
@@ -216,6 +229,7 @@ function broadcastSnapshot(): void {
 }
 
 let workerActive = false;
+const absUploadInFlight = new Set<string>();
 
 function findBook(bookId: string): Book | undefined {
   return books.find((b) => b.id === bookId);
@@ -226,6 +240,110 @@ function ensureBookAudioDir(bookId: string): string | null {
   if (!dir) return null;
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+async function buildMergedM4bForBook(book: Book): Promise<{
+  outputPath: string;
+  fileName: string;
+  cleanup: () => void;
+}> {
+  const readyChapters = book.chapters
+    .filter((ch) => ch.audioFile)
+    .sort((a, b) => a.index - b.index);
+  if (readyChapters.length === 0) {
+    throw new Error('No generated chapters available to export yet.');
+  }
+
+  const chapterInputs: Array<{ filePath: string; title: string; fallbackSeconds?: number }> = [];
+  for (const ch of readyChapters) {
+    if (!ch.audioFile) continue;
+    const filePath = safeResolve(paths.audioDir, book.id, ch.audioFile);
+    if (!filePath || !fs.existsSync(filePath)) continue;
+    chapterInputs.push({
+      filePath,
+      title: ch.title,
+      fallbackSeconds: ch.durationSeconds || ch.estimatedSeconds,
+    });
+  }
+
+  if (chapterInputs.length === 0) {
+    throw new Error('Generated chapter audio files are missing on disk.');
+  }
+
+  const coverPath = findBookCoverPath(paths.coversDir, book.id);
+  const { outputPath, cleanup } = await mergeChaptersToM4b({
+    chapters: chapterInputs,
+    title: book.title,
+    author: book.author,
+    coverPath,
+  });
+  const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
+  return { outputPath, fileName: `${slug}.m4b`, cleanup };
+}
+
+async function pushBookToAudiobookshelf(book: Book): Promise<{ scanned: boolean }> {
+  if (absUploadInFlight.has(book.id)) {
+    throw new Error('This audiobook is already being uploaded to Audiobookshelf.');
+  }
+  if (!isAudiobookshelfReady(settings)) {
+    throw new Error('Audiobookshelf is not configured. Check Settings → Audiobookshelf.');
+  }
+
+  absUploadInFlight.add(book.id);
+  book.audiobookshelfStatus = 'uploading';
+  book.audiobookshelfError = undefined;
+  book.updatedAt = new Date().toISOString();
+  persistState();
+  broadcastSnapshot();
+
+  let cleanupMerged: (() => void) | null = null;
+  try {
+    const merged = await buildMergedM4bForBook(book);
+    cleanupMerged = merged.cleanup;
+
+    const { scanned } = await uploadM4bToAudiobookshelf({
+      settings,
+      filePath: merged.outputPath,
+      fileName: merged.fileName,
+      title: book.title,
+      author: book.author,
+    });
+
+    book.audiobookshelfStatus = 'synced';
+    book.audiobookshelfSyncedAt = new Date().toISOString();
+    book.audiobookshelfError = undefined;
+    book.updatedAt = new Date().toISOString();
+    persistState();
+    broadcastSnapshot();
+    return { scanned };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Audiobookshelf upload failed.';
+    book.audiobookshelfStatus = 'error';
+    book.audiobookshelfError = message;
+    book.updatedAt = new Date().toISOString();
+    persistState();
+    broadcastSnapshot();
+    throw err;
+  } finally {
+    cleanupMerged?.();
+    absUploadInFlight.delete(book.id);
+  }
+}
+
+function maybeAutoSyncBookToAudiobookshelf(book: Book): void {
+  if (!settings.audiobookshelfEnabled || !isAudiobookshelfReady(settings)) return;
+  if (absUploadInFlight.has(book.id)) return;
+  if (book.chapters.length === 0) return;
+  const allReady = book.chapters.every((ch) => ch.status === 'ready' && Boolean(ch.audioFile));
+  if (!allReady) return;
+  const hasActiveJobs = queueState.jobs.some(
+    (j) => j.bookId === book.id && (j.status === 'queued' || j.status === 'running'),
+  );
+  if (hasActiveJobs) return;
+
+  void pushBookToAudiobookshelf(book).catch((err) => {
+    console.error(`[Audiobookshelf] Auto-upload failed for "${book.title}":`, err);
+  });
 }
 
 async function convertChapterToDisk(opts: {
@@ -395,6 +513,7 @@ async function processQueue(): Promise<void> {
         nextJob.status = 'completed';
         nextJob.progress = 100;
         nextJob.updatedAt = new Date().toISOString();
+        maybeAutoSyncBookToAudiobookshelf(book);
       } catch (err) {
         const typedErr = err as { isSoftLimit?: boolean; isDailySoftLimit?: boolean };
         const formatted = formatGeminiError(err);
@@ -1073,7 +1192,7 @@ async function startServer() {
           typeof req.body?.bestFor === 'string' && req.body.bestFor.trim()
             ? req.body.bestFor.trim().slice(0, 80)
             : 'Self-hosted audiobook narration',
-        sampleLine: 'This voice model is stored locally on your FolioVox server.',
+        sampleLine: 'This voice model is stored locally on your Bindery server.',
         baseVoice,
         styleDirective:
           typeof req.body?.styleDirective === 'string' && req.body.styleDirective.trim()
@@ -1602,6 +1721,7 @@ async function startServer() {
       }
       persistState();
       broadcastSnapshot();
+      maybeAutoSyncBookToAudiobookshelf(book);
       if (!res.writableEnded) res.end();
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -1721,44 +1841,14 @@ async function startServer() {
     const book = findBook(id);
     if (!book) return res.status(404).json({ error: 'Book not found.' });
 
-    const readyChapters = book.chapters
-      .filter((ch) => ch.audioFile)
-      .sort((a, b) => a.index - b.index);
-    if (readyChapters.length === 0) {
-      return res.status(400).json({ error: 'No generated chapters available to export yet.' });
-    }
-
-    const chapterInputs: Array<{ filePath: string; title: string; fallbackSeconds?: number }> = [];
-    for (const ch of readyChapters) {
-      if (!ch.audioFile) continue;
-      const filePath = safeResolve(paths.audioDir, id, ch.audioFile);
-      if (!filePath || !fs.existsSync(filePath)) continue;
-      chapterInputs.push({
-        filePath,
-        title: ch.title,
-        fallbackSeconds: ch.durationSeconds || ch.estimatedSeconds,
-      });
-    }
-
-    if (chapterInputs.length === 0) {
-      return res.status(404).json({ error: 'Generated chapter audio files are missing on disk.' });
-    }
-
     let cleanupMerged: (() => void) | null = null;
     try {
-      const coverPath = findBookCoverPath(paths.coversDir, book.id);
-      const { outputPath, cleanup } = await mergeChaptersToM4b({
-        chapters: chapterInputs,
-        title: book.title,
-        author: book.author,
-        coverPath,
-      });
+      const { outputPath, fileName, cleanup } = await buildMergedM4bForBook(book);
       cleanupMerged = cleanup;
 
       const stat = fs.statSync(outputPath);
-      const slug = book.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'audiobook';
       res.setHeader('Content-Type', 'audio/mp4');
-      res.setHeader('Content-Disposition', `attachment; filename="${slug}.m4b"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       res.setHeader('Content-Length', String(stat.size));
 
       const stream = fs.createReadStream(outputPath);
@@ -1772,8 +1862,35 @@ async function startServer() {
       stream.pipe(res);
     } catch (err) {
       cleanupMerged?.();
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to export M4B audiobook.',
+      const msg = err instanceof Error ? err.message : 'Failed to export M4B audiobook.';
+      const status = msg.includes('No generated chapters') ? 400 : msg.includes('missing on disk') ? 404 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/books/:id/audiobookshelf', requireAuth, async (req, res) => {
+    const id = req.params.id;
+    if (!isSafeId(id)) return res.status(400).json({ error: 'Invalid book ID.' });
+    const book = findBook(id);
+    if (!book) return res.status(404).json({ error: 'Book not found.' });
+    if (!isAudiobookshelfReady(settings)) {
+      return res.status(400).json({
+        error: 'Audiobookshelf is not configured. Set the server URL, library, folder, and AUDIOBOOKSHELF_API_KEY in Settings.',
+      });
+    }
+    if (absUploadInFlight.has(book.id)) {
+      return res.status(409).json({ error: 'This audiobook is already being uploaded to Audiobookshelf.' });
+    }
+    if (!book.chapters.some((ch) => ch.audioFile)) {
+      return res.status(400).json({ error: 'Convert at least one chapter before sending to Audiobookshelf.' });
+    }
+
+    try {
+      const { scanned } = await pushBookToAudiobookshelf(book);
+      res.json({ ok: true, book, scanned });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to upload audiobook to Audiobookshelf.',
       });
     }
   });
@@ -1800,6 +1917,12 @@ async function startServer() {
     res.json(result);
   });
 
+  app.post('/api/settings/test-audiobookshelf', requireAdmin, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : settings.audiobookshelfUrl;
+    const result = await testAudiobookshelfConnection(rawUrl);
+    res.json(result);
+  });
+
   // ---------- Admin Settings & DATA_DIR Management ----------
   app.get('/api/settings', requireAdmin, (_req, res) => {
     res.json({
@@ -1807,6 +1930,7 @@ async function startServer() {
       storage: computeStorageStats(settings.dataDir),
       apiConfigured: hasGeminiApiKey(),
       localTtsApiKeyConfigured: hasLocalTtsApiKey(),
+      audiobookshelfApiKeyConfigured: hasAudiobookshelfApiKey(),
       usage: getUsageSnapshot(),
     });
   });
@@ -1829,6 +1953,11 @@ async function startServer() {
       dailyRequestLimit,
       rpmLimit,
       pauseOnSoftLimit,
+      audiobookshelfEnabled,
+      audiobookshelfUrl,
+      audiobookshelfLibraryId,
+      audiobookshelfFolderId,
+      audiobookshelfScanAfterUpload,
     } = req.body ?? {};
 
     if (typeof dataDir === 'string' && dataDir.trim()) {
@@ -1909,6 +2038,39 @@ async function startServer() {
     if (defaultPitch !== undefined) settings.defaultPitch = clamp(Number(defaultPitch), -6, 6);
     if (autoCacheOffline !== undefined) settings.autoCacheOffline = Boolean(autoCacheOffline);
 
+    if (audiobookshelfUrl !== undefined) {
+      const rawAbsUrl = typeof audiobookshelfUrl === 'string' ? audiobookshelfUrl.trim() : '';
+      if (rawAbsUrl) {
+        const absCheck = validateAudiobookshelfUrl(rawAbsUrl);
+        if (!absCheck.ok) {
+          return res.status(400).json({ error: absCheck.error });
+        }
+        settings.audiobookshelfUrl = absCheck.baseUrl;
+      } else {
+        settings.audiobookshelfUrl = '';
+      }
+    }
+    if (audiobookshelfLibraryId !== undefined) {
+      const libId = typeof audiobookshelfLibraryId === 'string' ? audiobookshelfLibraryId.trim() : '';
+      if (libId && !isSafeAbsId(libId)) {
+        return res.status(400).json({ error: 'Invalid Audiobookshelf library ID.' });
+      }
+      settings.audiobookshelfLibraryId = libId;
+    }
+    if (audiobookshelfFolderId !== undefined) {
+      const folderId = typeof audiobookshelfFolderId === 'string' ? audiobookshelfFolderId.trim() : '';
+      if (folderId && !isSafeAbsId(folderId)) {
+        return res.status(400).json({ error: 'Invalid Audiobookshelf folder ID.' });
+      }
+      settings.audiobookshelfFolderId = folderId;
+    }
+    if (audiobookshelfEnabled !== undefined) {
+      settings.audiobookshelfEnabled = Boolean(audiobookshelfEnabled);
+    }
+    if (audiobookshelfScanAfterUpload !== undefined) {
+      settings.audiobookshelfScanAfterUpload = Boolean(audiobookshelfScanAfterUpload);
+    }
+
     settings = saveSettings(settings);
     broadcastSnapshot();
     res.json({
@@ -1916,6 +2078,7 @@ async function startServer() {
       storage: computeStorageStats(settings.dataDir),
       apiConfigured: hasGeminiApiKey(),
       localTtsApiKeyConfigured: hasLocalTtsApiKey(),
+      audiobookshelfApiKeyConfigured: hasAudiobookshelfApiKey(),
       usage: getUsageSnapshot(),
     });
   });
@@ -2051,7 +2214,7 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FolioVox running on http://0.0.0.0:${PORT} (DATA_DIR: ${settings.dataDir})`);
+    console.log(`Bindery running on http://0.0.0.0:${PORT} (DATA_DIR: ${settings.dataDir})`);
     if (queueState.jobs.some((j) => j.status === 'queued') && !queueState.paused) {
       void processQueue();
     }
@@ -2059,6 +2222,6 @@ export class ErrorOverlay extends HTMLElement {}
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start FolioVox server:', err);
+  console.error('Failed to start Bindery server:', err);
   process.exit(1);
 });

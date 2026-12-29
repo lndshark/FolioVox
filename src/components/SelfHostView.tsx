@@ -61,7 +61,7 @@ export const SelfHostView: React.FC<SelfHostViewProps> = ({
           Self-host &amp; offline storage
         </h1>
         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Run FolioVox on your own server with Docker and manage chapters cached locally in this browser.
+          Run Bindery on your own server with Docker and manage chapters cached locally in this browser.
         </p>
       </div>
 
