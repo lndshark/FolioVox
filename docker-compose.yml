@@ -4,10 +4,10 @@ services:
     container_name: bindery
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "3051:3051"
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - PORT=3051
       - DATA_DIR=/app/data
       - CONFIG_DIR=/app/config
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

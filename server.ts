@@ -104,7 +104,23 @@ import type {
   VoiceId,
 } from './src/types.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function resolveServerPort(): number {
+  const portFlagIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
+  if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
+    const cliPort = Number(process.argv[portFlagIdx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) return cliPort;
+  }
+  const inlineFlag = process.argv.find((arg) => arg.startsWith('--port='));
+  if (inlineFlag) {
+    const cliPort = Number(inlineFlag.slice('--port='.length));
+    if (Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535) return cliPort;
+  }
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) return envPort;
+  return 3051;
+}
+
+const PORT = resolveServerPort();
 
 let settings: AppSettings = loadSettings();
 ensureDataDirectories(settings.dataDir);
