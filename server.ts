@@ -25,6 +25,11 @@ import {
   validateAudiobookshelfUrl,
 } from './server/audiobookshelf.ts';
 import {
+  getSecretStatus,
+  sanitizeSecretInput,
+  updateStoredSecrets,
+} from './server/secrets.ts';
+import {
   buildLocalVoiceCatalog,
   createVoiceStudioProfile,
   deleteVoiceStudioProfile,
@@ -1929,13 +1934,34 @@ async function startServer() {
 
   app.post('/api/settings/test-local-tts', requireAdmin, async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url : settings.localTtsUrl;
-    const result = await testLocalTtsConnection(rawUrl);
+    let apiKeyOverride: string | undefined;
+    let pinOverride: string | undefined;
+    if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+      const checked = sanitizeSecretInput(req.body.apiKey, 'Local TTS API key', 512);
+      if (!checked.ok) return res.status(400).json({ ok: false, message: checked.error });
+      apiKeyOverride = checked.value;
+    }
+    if (typeof req.body?.pin === 'string' && req.body.pin.trim()) {
+      const checked = sanitizeSecretInput(req.body.pin, 'Local TTS PIN', 64);
+      if (!checked.ok) return res.status(400).json({ ok: false, message: checked.error });
+      pinOverride = checked.value;
+    }
+    const result = await testLocalTtsConnection(rawUrl, {
+      apiKey: apiKeyOverride,
+      pin: pinOverride,
+    });
     res.json(result);
   });
 
   app.post('/api/settings/test-audiobookshelf', requireAdmin, async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url : settings.audiobookshelfUrl;
-    const result = await testAudiobookshelfConnection(rawUrl);
+    let apiKeyOverride: string | undefined;
+    if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+      const checked = sanitizeSecretInput(req.body.apiKey, 'Audiobookshelf API key', 512);
+      if (!checked.ok) return res.status(400).json({ ok: false, message: checked.error });
+      apiKeyOverride = checked.value;
+    }
+    const result = await testAudiobookshelfConnection(rawUrl, apiKeyOverride);
     res.json(result);
   });
 
@@ -1947,6 +1973,7 @@ async function startServer() {
       apiConfigured: hasGeminiApiKey(),
       localTtsApiKeyConfigured: hasLocalTtsApiKey(),
       audiobookshelfApiKeyConfigured: hasAudiobookshelfApiKey(),
+      secretStatus: getSecretStatus(),
       usage: getUsageSnapshot(),
     });
   });
@@ -1974,6 +2001,12 @@ async function startServer() {
       audiobookshelfLibraryId,
       audiobookshelfFolderId,
       audiobookshelfScanAfterUpload,
+      audiobookshelfApiKey,
+      clearAudiobookshelfApiKey,
+      localTtsApiKey,
+      clearLocalTtsApiKey,
+      localTtsPin,
+      clearLocalTtsPin,
     } = req.body ?? {};
 
     if (typeof dataDir === 'string' && dataDir.trim()) {
@@ -2087,6 +2120,21 @@ async function startServer() {
       settings.audiobookshelfScanAfterUpload = Boolean(audiobookshelfScanAfterUpload);
     }
 
+    const secretUpdate = updateStoredSecrets({
+      audiobookshelfApiKey: typeof audiobookshelfApiKey === 'string' ? audiobookshelfApiKey : undefined,
+      clearAudiobookshelfApiKey: Boolean(clearAudiobookshelfApiKey),
+      localTtsApiKey: typeof localTtsApiKey === 'string' ? localTtsApiKey : undefined,
+      clearLocalTtsApiKey: Boolean(clearLocalTtsApiKey),
+      localTtsPin: typeof localTtsPin === 'string' ? localTtsPin : undefined,
+      clearLocalTtsPin: Boolean(clearLocalTtsPin),
+    });
+    if (!secretUpdate.ok) {
+      return res.status(400).json({ error: secretUpdate.error });
+    }
+    if (secretUpdate.changedLocal) {
+      invalidateLocalVoicesCache();
+    }
+
     settings = saveSettings(settings);
     broadcastSnapshot();
     res.json({
@@ -2095,6 +2143,7 @@ async function startServer() {
       apiConfigured: hasGeminiApiKey(),
       localTtsApiKeyConfigured: hasLocalTtsApiKey(),
       audiobookshelfApiKeyConfigured: hasAudiobookshelfApiKey(),
+      secretStatus: getSecretStatus(),
       usage: getUsageSnapshot(),
     });
   });

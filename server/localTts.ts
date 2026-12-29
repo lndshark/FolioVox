@@ -7,6 +7,7 @@ import type {
   VoiceOption,
 } from '../src/types.ts';
 import { stripWavHeaderIfPresent, TTS_SAMPLE_RATE } from './tts.ts';
+import { getEffectiveSecret, isEnvSecretSet } from './secrets.ts';
 
 const BUILTIN_GEMINI_VOICES = new Set(['Kore', 'Charon', 'Zephyr', 'Puck', 'Fenrir', 'Talia']);
 
@@ -475,16 +476,19 @@ export async function buildLocalVoiceCatalog(
 }
 
 export function hasLocalTtsApiKey(): boolean {
-  return Boolean(
-    (process.env.LOCAL_TTS_API_KEY && process.env.LOCAL_TTS_API_KEY.trim().length > 0) ||
-      (process.env.LOCAL_TTS_PIN && process.env.LOCAL_TTS_PIN.trim().length > 0),
-  );
+  return Boolean(getEffectiveSecret('localTtsApiKey') || getEffectiveSecret('localTtsPin'));
 }
 
-function getLocalAuthHeaders(): Record<string, string> {
+function getLocalAuthHeaders(overrides?: { apiKey?: string; pin?: string }): Record<string, string> {
   const headers: Record<string, string> = {};
-  const key = process.env.LOCAL_TTS_API_KEY?.trim();
-  const pin = process.env.LOCAL_TTS_PIN?.trim();
+  const key =
+    isEnvSecretSet('localTtsApiKey')
+      ? getEffectiveSecret('localTtsApiKey')
+      : overrides?.apiKey?.trim() || getEffectiveSecret('localTtsApiKey');
+  const pin =
+    isEnvSecretSet('localTtsPin')
+      ? getEffectiveSecret('localTtsPin')
+      : overrides?.pin?.trim() || getEffectiveSecret('localTtsPin');
   if (key) {
     headers.Authorization = `Bearer ${key}`;
     if (!pin && /^\d{4,8}$/.test(key)) {
@@ -906,14 +910,17 @@ export async function deleteVoiceStudioProfile(opts: {
   invalidateLocalVoicesCache();
 }
 
-export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTestResult> {
+export async function testLocalTtsConnection(
+  rawUrl: string,
+  authOverrides?: { apiKey?: string; pin?: string },
+): Promise<LocalTtsTestResult> {
   const checked = validateLocalTtsUrl(rawUrl);
   if (!checked.ok) {
     return { ok: false, message: checked.error };
   }
 
   const startedAt = Date.now();
-  const headers = getLocalAuthHeaders();
+  const headers = getLocalAuthHeaders(authOverrides);
   const voices: string[] = [];
   let serverKind: LocalServerKind = 'generic';
   let engines: LocalTtsEngineInfo[] | undefined;
@@ -1054,7 +1061,7 @@ export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTe
       endpoint: checked.baseUrl,
       latencyMs: Date.now() - startedAt,
       serverKind: 'voicestudio',
-      message: `Reached ${checked.baseUrl}, but the server returned HTTP 401 (Unauthorized). For VoiceStudio over LAN, set LOCAL_TTS_PIN (6-digit Share PIN) or LOCAL_TTS_API_KEY (matching OMNIVOICE_API_KEY) in Bindery's .env and restart.`,
+      message: `Reached ${checked.baseUrl}, but the server returned HTTP 401 (Unauthorized). Enter your VoiceStudio 6-digit Share PIN or API key below (or set LOCAL_TTS_PIN / LOCAL_TTS_API_KEY in .env).`,
     };
   }
 
@@ -1097,7 +1104,7 @@ export async function testLocalTtsConnection(rawUrl: string): Promise<LocalTtsTe
       ok: false,
       endpoint: checked.baseUrl,
       latencyMs: Date.now() - startedAt,
-      message: `Reached ${checked.baseUrl}, but it returned HTTP 401 (Unauthorized). Set LOCAL_TTS_API_KEY or LOCAL_TTS_PIN in Bindery's .env and restart.`,
+      message: `Reached ${checked.baseUrl}, but it returned HTTP 401 (Unauthorized). Enter your API key or PIN below (or set LOCAL_TTS_API_KEY / LOCAL_TTS_PIN in .env).`,
     };
   }
 

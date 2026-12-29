@@ -5,13 +5,16 @@ import type {
   AudiobookshelfLibrary,
   AudiobookshelfTestResult,
 } from '../src/types.ts';
+import { getEffectiveSecret, isEnvSecretSet } from './secrets.ts';
 
 export function hasAudiobookshelfApiKey(): boolean {
-  return Boolean(process.env.AUDIOBOOKSHELF_API_KEY && process.env.AUDIOBOOKSHELF_API_KEY.trim().length > 0);
+  return Boolean(getEffectiveSecret('audiobookshelfApiKey'));
 }
 
-function getAbsAuthHeaders(): Record<string, string> {
-  const token = process.env.AUDIOBOOKSHELF_API_KEY?.trim();
+function getAbsAuthHeaders(overrideApiKey?: string): Record<string, string> {
+  const token = isEnvSecretSet('audiobookshelfApiKey')
+    ? getEffectiveSecret('audiobookshelfApiKey')
+    : overrideApiKey?.trim() || getEffectiveSecret('audiobookshelfApiKey');
   if (!token) return {};
   return { Authorization: `Bearer ${token}` };
 }
@@ -127,16 +130,20 @@ function parseLibraries(payload: unknown): AudiobookshelfLibrary[] {
   return libraries;
 }
 
-export async function testAudiobookshelfConnection(rawUrl: string): Promise<AudiobookshelfTestResult> {
+export async function testAudiobookshelfConnection(
+  rawUrl: string,
+  overrideApiKey?: string,
+): Promise<AudiobookshelfTestResult> {
   const checked = validateAudiobookshelfUrl(rawUrl);
   if (!checked.ok) {
     return { ok: false, message: checked.error };
   }
-  if (!hasAudiobookshelfApiKey()) {
+  const authHeaders = getAbsAuthHeaders(overrideApiKey);
+  if (!authHeaders.Authorization) {
     return {
       ok: false,
       endpoint: checked.baseUrl,
-      message: 'AUDIOBOOKSHELF_API_KEY is not set in Bindery’s server environment (.env). Generate an API key in Audiobookshelf (Settings → Users → API Keys), add it to .env, and restart Bindery.',
+      message: 'Audiobookshelf API key is not configured. Enter it below or set AUDIOBOOKSHELF_API_KEY in .env (generate one in Audiobookshelf under Settings → Users → API Keys).',
     };
   }
 
@@ -144,7 +151,7 @@ export async function testAudiobookshelfConnection(rawUrl: string): Promise<Audi
   try {
     const res = await fetch(`${checked.baseUrl}/api/libraries`, {
       method: 'GET',
-      headers: getAbsAuthHeaders(),
+      headers: authHeaders,
       redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
@@ -155,7 +162,7 @@ export async function testAudiobookshelfConnection(rawUrl: string): Promise<Audi
         ok: false,
         endpoint: checked.baseUrl,
         latencyMs,
-        message: `Reached ${checked.baseUrl}, but Audiobookshelf returned HTTP ${res.status}. Verify AUDIOBOOKSHELF_API_KEY in .env has upload permission.`,
+        message: `Reached ${checked.baseUrl}, but Audiobookshelf returned HTTP ${res.status}. Verify your Audiobookshelf API key has upload permission.`,
       };
     }
     if (!res.ok) {

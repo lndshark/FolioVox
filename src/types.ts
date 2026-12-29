@@ -245,3 +245,12 @@ export interface LibrarySnapshot {
   apiConfigured: boolean;
   audiobookshelfConfigured?: boolean;
 }
+
+export type SecretSource = 'env' | 'settings' | 'none';
+
+export interface IntegrationSecretsStatus {
+  audiobookshelfApiKey: SecretSource;
+  localTtsApiKey: SecretSource;
+  localTtsPin: SecretSource;
+}
+

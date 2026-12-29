@@ -24,6 +24,7 @@ import type {
   AudiobookshelfLibrary,
   AudiobookshelfTestResult,
   AuthUser,
+  IntegrationSecretsStatus,
   LocalTtsTestResult,
   NarrationStyleId,
   StorageStats,
@@ -61,9 +62,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [storage, setStorage] = useState<StorageStats | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
-  const [localTtsApiKeyConfigured, setLocalTtsApiKeyConfigured] = useState(false);
   const [geminiApiConfigured, setGeminiApiConfigured] = useState(false);
-  const [absApiKeyConfigured, setAbsApiKeyConfigured] = useState(false);
+  const [secretStatus, setSecretStatus] = useState<IntegrationSecretsStatus>({
+    audiobookshelfApiKey: 'none',
+    localTtsApiKey: 'none',
+    localTtsPin: 'none',
+  });
+  const [absApiKeyInput, setAbsApiKeyInput] = useState('');
+  const [localTtsApiKeyInput, setLocalTtsApiKeyInput] = useState('');
+  const [localTtsPinInput, setLocalTtsPinInput] = useState('');
+  const [clearingSecret, setClearingSecret] = useState<string | null>(null);
   const [migrateData, setMigrateData] = useState(true);
 
   // Local TTS test state
@@ -122,8 +130,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setStorage(sData.storage as StorageStats);
         setUsage((sData.usage as UsageSnapshot) || null);
         setGeminiApiConfigured(Boolean(sData.apiConfigured));
-        setLocalTtsApiKeyConfigured(Boolean(sData.localTtsApiKeyConfigured));
-        setAbsApiKeyConfigured(Boolean(sData.audiobookshelfApiKeyConfigured));
+        if (sData.secretStatus) {
+          setSecretStatus(sData.secretStatus as IntegrationSecretsStatus);
+        }
       }
       if (uRes.ok) {
         const uData = await uRes.json();
@@ -187,6 +196,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           audiobookshelfLibraryId: settings.audiobookshelfLibraryId,
           audiobookshelfFolderId: settings.audiobookshelfFolderId,
           audiobookshelfScanAfterUpload: settings.audiobookshelfScanAfterUpload,
+          ...(secretStatus.audiobookshelfApiKey !== 'env' && absApiKeyInput.trim()
+            ? { audiobookshelfApiKey: absApiKeyInput.trim() }
+            : {}),
+          ...(secretStatus.localTtsApiKey !== 'env' && localTtsApiKeyInput.trim()
+            ? { localTtsApiKey: localTtsApiKeyInput.trim() }
+            : {}),
+          ...(secretStatus.localTtsPin !== 'env' && localTtsPinInput.trim()
+            ? { localTtsPin: localTtsPinInput.trim() }
+            : {}),
         }),
       });
       const data = await res.json();
@@ -199,18 +217,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setStorage(data.storage as StorageStats);
       if (data.usage) setUsage(data.usage as UsageSnapshot);
       if (typeof data.apiConfigured === 'boolean') setGeminiApiConfigured(data.apiConfigured);
-      if (typeof data.localTtsApiKeyConfigured === 'boolean') {
-        setLocalTtsApiKeyConfigured(data.localTtsApiKeyConfigured);
+      if (data.secretStatus) {
+        setSecretStatus(data.secretStatus as IntegrationSecretsStatus);
       }
-      if (typeof data.audiobookshelfApiKeyConfigured === 'boolean') {
-        setAbsApiKeyConfigured(data.audiobookshelfApiKeyConfigured);
-      }
+      setAbsApiKeyInput('');
+      setLocalTtsApiKeyInput('');
+      setLocalTtsPinInput('');
       onSettingsSaved(data.settings as AppSettings);
       onNotify('Settings saved.');
     } catch {
       onNotify('Network error while saving settings.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleClearSecret = async (
+    field: 'clearAudiobookshelfApiKey' | 'clearLocalTtsApiKey' | 'clearLocalTtsPin',
+    label: string,
+  ) => {
+    setClearingSecret(field);
+    try {
+      const res = await apiFetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [field]: true }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotify(data.error || `Failed to clear ${label}.`, 'error');
+        return;
+      }
+      if (data.secretStatus) {
+        setSecretStatus(data.secretStatus as IntegrationSecretsStatus);
+      }
+      if (data.settings) {
+        onSettingsSaved(data.settings as AppSettings);
+      }
+      onNotify(`Cleared saved ${label}.`);
+    } catch {
+      onNotify(`Network error while clearing ${label}.`, 'error');
+    } finally {
+      setClearingSecret(null);
     }
   };
 
@@ -222,7 +270,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await apiFetch('/api/settings/test-audiobookshelf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: settings.audiobookshelfUrl }),
+        body: JSON.stringify({
+          url: settings.audiobookshelfUrl,
+          ...(secretStatus.audiobookshelfApiKey !== 'env' && absApiKeyInput.trim()
+            ? { apiKey: absApiKeyInput.trim() }
+            : {}),
+        }),
       });
       const data = (await res.json()) as AudiobookshelfTestResult;
       setAbsTestResult(data);
@@ -260,7 +313,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await apiFetch('/api/settings/test-local-tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: settings.localTtsUrl }),
+        body: JSON.stringify({
+          url: settings.localTtsUrl,
+          ...(secretStatus.localTtsApiKey !== 'env' && localTtsApiKeyInput.trim()
+            ? { apiKey: localTtsApiKeyInput.trim() }
+            : {}),
+          ...(secretStatus.localTtsPin !== 'env' && localTtsPinInput.trim()
+            ? { pin: localTtsPinInput.trim() }
+            : {}),
+        }),
       });
       const data = (await res.json()) as LocalTtsTestResult;
       setTestResult(data);
@@ -707,7 +768,96 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </button>
                       </div>
                       <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                        VoiceStudio on another LAN PC: <code className="font-mono text-[11px]">http://192.168.x.x:3900</code> (enable Sharing &amp; Remote Access or <code className="font-mono text-[11px]">--host 0.0.0.0</code> on VoiceStudio). Auth is read from <code className="font-mono text-[11px]">LOCAL_TTS_API_KEY</code> or <code className="font-mono text-[11px]">LOCAL_TTS_PIN</code> in your server environment ({localTtsApiKeyConfigured ? 'configured' : 'not set'}).
+                        VoiceStudio on another LAN PC: <code className="font-mono text-[11px]">http://192.168.x.x:3900</code> (enable Sharing &amp; Remote Access or <code className="font-mono text-[11px]">--host 0.0.0.0</code> on VoiceStudio).
+                      </p>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label htmlFor="local-tts-api-key" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Local TTS API key <span className="font-normal text-slate-400">(optional)</span>
+                        </label>
+                        {secretStatus.localTtsApiKey === 'settings' && (
+                          <button
+                            type="button"
+                            disabled={clearingSecret === 'clearLocalTtsApiKey'}
+                            onClick={() => void handleClearSecret('clearLocalTtsApiKey', 'Local TTS API key')}
+                            className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            Clear saved
+                          </button>
+                        )}
+                      </div>
+                      {secretStatus.localTtsApiKey === 'env' ? (
+                        <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
+                          Managed via <code className="font-mono text-[11px]">LOCAL_TTS_API_KEY</code> in <code className="font-mono text-[11px]">.env</code>
+                        </div>
+                      ) : (
+                        <input
+                          id="local-tts-api-key"
+                          type="password"
+                          autoComplete="off"
+                          placeholder={
+                            secretStatus.localTtsApiKey === 'settings'
+                              ? 'Saved securely — enter new key to replace'
+                              : 'Bearer token (e.g. OMNIVOICE_API_KEY)'
+                          }
+                          value={localTtsApiKeyInput}
+                          onChange={(e) => setLocalTtsApiKeyInput(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                        />
+                      )}
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {secretStatus.localTtsApiKey === 'env'
+                          ? 'Environment variable takes precedence over Settings.'
+                          : secretStatus.localTtsApiKey === 'settings'
+                          ? 'Stored encrypted on the server (never sent back to the browser).'
+                          : 'Set here or via LOCAL_TTS_API_KEY in .env.'}
+                      </p>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label htmlFor="local-tts-pin" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                          VoiceStudio Share PIN <span className="font-normal text-slate-400">(optional)</span>
+                        </label>
+                        {secretStatus.localTtsPin === 'settings' && (
+                          <button
+                            type="button"
+                            disabled={clearingSecret === 'clearLocalTtsPin'}
+                            onClick={() => void handleClearSecret('clearLocalTtsPin', 'VoiceStudio Share PIN')}
+                            className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            Clear saved
+                          </button>
+                        )}
+                      </div>
+                      {secretStatus.localTtsPin === 'env' ? (
+                        <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
+                          Managed via <code className="font-mono text-[11px]">LOCAL_TTS_PIN</code> in <code className="font-mono text-[11px]">.env</code>
+                        </div>
+                      ) : (
+                        <input
+                          id="local-tts-pin"
+                          type="password"
+                          autoComplete="off"
+                          inputMode="numeric"
+                          placeholder={
+                            secretStatus.localTtsPin === 'settings'
+                              ? 'Saved securely — enter new PIN to replace'
+                              : '6-digit Share PIN from VoiceStudio'
+                          }
+                          value={localTtsPinInput}
+                          onChange={(e) => setLocalTtsPinInput(e.target.value)}
+                          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                        />
+                      )}
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {secretStatus.localTtsPin === 'env'
+                          ? 'Environment variable takes precedence over Settings.'
+                          : secretStatus.localTtsPin === 'settings'
+                          ? 'Stored encrypted on the server (never sent back to the browser).'
+                          : 'Set here or via LOCAL_TTS_PIN in .env.'}
                       </p>
                     </div>
 
@@ -1054,17 +1204,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                 </div>
                 <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                  API authentication is read from <code className="font-mono text-[11px]">AUDIOBOOKSHELF_API_KEY</code> in Bindery&apos;s server environment (
-                  <span
-                    className={
-                      absApiKeyConfigured
-                        ? 'font-medium text-emerald-700 dark:text-emerald-400'
-                        : 'font-medium text-amber-700 dark:text-amber-400'
-                    }
+                  Use the LAN IP or URL of your Audiobookshelf instance (for example <code className="font-mono text-[11px]">http://192.168.1.50:13378</code>).
+                </p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="abs-api-key"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    {absApiKeyConfigured ? 'configured' : 'not set'}
-                  </span>
-                  ). Generate an API key in Audiobookshelf under Settings → Users → API Keys (ensure the user has upload permission).
+                    Audiobookshelf API key
+                  </label>
+                  {secretStatus.audiobookshelfApiKey === 'settings' && (
+                    <button
+                      type="button"
+                      disabled={clearingSecret === 'clearAudiobookshelfApiKey'}
+                      onClick={() => void handleClearSecret('clearAudiobookshelfApiKey', 'Audiobookshelf API key')}
+                      className="text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      Clear saved
+                    </button>
+                  )}
+                </div>
+                {secretStatus.audiobookshelfApiKey === 'env' ? (
+                  <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/20 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
+                    Managed via <code className="font-mono text-[11px]">AUDIOBOOKSHELF_API_KEY</code> in <code className="font-mono text-[11px]">.env</code> (overrides Settings).
+                  </div>
+                ) : (
+                  <input
+                    id="abs-api-key"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={
+                      secretStatus.audiobookshelfApiKey === 'settings'
+                        ? 'Saved securely — enter new API key to replace'
+                        : 'Paste API key from Audiobookshelf (Settings → Users → API Keys)'
+                    }
+                    value={absApiKeyInput}
+                    onChange={(e) => setAbsApiKeyInput(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 font-mono text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+                  />
+                )}
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  {secretStatus.audiobookshelfApiKey === 'settings'
+                    ? 'Stored encrypted on the server and never sent back to the browser. Make sure the user has upload permission in Audiobookshelf.'
+                    : 'Generate an API key in Audiobookshelf under Settings → Users → API Keys (with upload permission), or set AUDIOBOOKSHELF_API_KEY in .env.'}
                 </p>
               </div>
 
